@@ -26,14 +26,14 @@ body { margin: 0; min-height: 100vh; color: var(--fg); font: 15px/1.5 Inter, ui-
 @media (prefers-reduced-motion: reduce) { .bg { animation: none; } }
 
 header { position: sticky; top: 0; z-index: 5; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--bg) 82%, transparent); }
-.bar { max-width: 1320px; margin: 0 auto; padding: 12px 20px 6px; display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+.bar { max-width: 1320px; margin: 0 auto; padding: 12px 20px 6px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .brand { display: flex; align-items: center; gap: 12px; }
 .logo { width: 38px; height: 38px; border-radius: 12px 12px 6px 6px; background: linear-gradient(160deg, var(--accent), #e7a35a); display: grid; place-items: center; color: #fff; font: 600 19px var(--serif); box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 40%, transparent); }
 .brand b { display: block; font: 600 20px/1.2 var(--serif); }
 #campaign { font-size: 12px; color: var(--muted); }
 .modebar { background: color-mix(in srgb, var(--bad) 12%, transparent); color: var(--bad); border: 1px solid color-mix(in srgb, var(--bad) 40%, transparent); border-radius: 30px; padding: 4px 14px; font-size: 12px; font-weight: 700; letter-spacing: .04em; }
 nav { display: flex; gap: 4px; margin-left: auto; padding: 5px; border-radius: 14px; background: var(--panel); border: 1px solid var(--edge); box-shadow: var(--shadow); counter-reset: step; }
-nav button { counter-increment: step; display: flex; align-items: center; gap: 8px; border: 0; background: none; color: var(--muted); padding: 7px 14px; }
+nav button { counter-increment: step; display: flex; align-items: center; gap: 6px; border: 0; background: none; color: var(--muted); padding: 7px 9px; }
 nav button::before { content: counter(step); width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: 700; background: var(--line); color: var(--fg); }
 nav button.on { background: var(--acc2); color: var(--accent); font-weight: 600; }
 nav button.on::before { background: var(--accent); color: #fff; }
@@ -63,7 +63,7 @@ button:active:not(:disabled) { transform: scale(.98); }
 button:disabled { opacity: .45; cursor: not-allowed; }
 button.primary { background: var(--accent); color: #fff; border-color: transparent; font-weight: 600; box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent); }
 button.danger { color: var(--bad); }
-header input { padding: 5px 10px; border-radius: 9px; }
+header input { padding: 5px 10px; width: 17ch; border-radius: 9px; }
 header label { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
 .muted { color: var(--muted); }
 .panel { background: var(--panel); border: 1px solid var(--edge); box-shadow: var(--shadow); border-radius: var(--r); padding: 20px; margin-bottom: 16px; }
