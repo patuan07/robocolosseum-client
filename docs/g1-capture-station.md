@@ -51,6 +51,8 @@ uncommitted changes.
    - Video webcam: camera and device picker, dashed framing guide, Record / Stop, and Mark start / Mark end (keys
      `S` / `E`) while recording. Markers become takes (`live-marker`); the recording is uploaded when you stop.
 3. **Review.** Trim takes on the timeline, label them, set verdicts, press Process.
+   A take can be at most 20 s: longer ones are saved but refused at Process (so they can't be approved) until
+   trimmed or split.
 4. **Library.** *Approve kept takes* writes `approved.json`. Every kept take must be processed (and not edited since).
 
 ### Review keys

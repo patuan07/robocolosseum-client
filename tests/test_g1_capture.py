@@ -323,6 +323,18 @@ def test_gemx_process_then_approve(station, video_hd):
 
 
 # ---------------------------------------------------------------- PICO session against a fake worker
+def test_take_over_20s_is_kept_but_not_processed(station, video_hd):
+    cid = ready_capture(station, video_hd)
+    base = f'/api/captures/{cid}'
+    tid = station.store.add_take(cid, 0.0, 20.5, origin='live-marker')['take_id']
+    r = station.post(f'{base}/takes/{tid}/process')
+    assert r.status_code >= 400 and 'limit is 20 s' in r.text
+    assert station.store.takes(cid)[0]['processing'] is None
+
+    station.patch(f'{base}/takes/{tid}', json={'out_s': 2.0})
+    assert station.post(f'{base}/takes/{tid}/process').status_code == 200
+
+
 def test_pico_session_end_to_end(station, tmp_path):
     assert station.post('/api/pico/start', json={'source': '/no/such.bin'}).status_code == 400
     assert station.post('/api/pico/cmd', json={'cmd': 'start'}).status_code == 409

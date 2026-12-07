@@ -35,6 +35,7 @@ STATIC = Path(__file__).resolve().parent / 'static'
 SOURCE_EXTS = ('mp4', 'webm', 'mov', 'mkv')
 MAX_UPLOAD = 4 << 30
 MIN_DISK_GB = 5
+MAX_TAKE_S = 20
 WS_HZ = 30
 BUSY = ('queued', 'running', 'waiting_gpu')
 GEMX_VENV = SONIC / 'GEM-X/.venv'
@@ -339,6 +340,9 @@ def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python:
             raise RuntimeError(f"capture is {meta['state']}, not ready")
         if (take.get('processing') or {}).get('state') in BUSY:
             raise RuntimeError('this take is already being processed')
+        length = take['out_s'] - take['in_s']
+        if length > MAX_TAKE_S + 0.05:      # approval needs processing, so longer takes never reach the robot
+            raise RuntimeError(f'take is {length:.1f} s; the limit is {MAX_TAKE_S} s. Trim it or split it.')
         return (previews if meta['kind'] == 'pico' else gemx).submit(cid, tid)
 
     @app.get('/api/captures/{cid}/takes/{tid}/preview')
