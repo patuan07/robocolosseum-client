@@ -36,6 +36,7 @@ colosseum-client-demo = "colosseum_client.cli:main"
 colosseum-robot = "colosseum_client.robot_cli:main"
 colosseum-upload-dataset = "colosseum_client.dataset_upload:main"
 colosseum-rover-ui = "colosseum_client.rover_ui:main"
+colosseum-g1-capture = "colosseum_client.g1_capture.server:main"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

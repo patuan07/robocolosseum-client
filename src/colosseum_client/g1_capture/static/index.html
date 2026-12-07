@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G1 capture station</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="row">
+    <b id="campaign">campaign</b>
+    <label>operator <input id="operator" size="12" placeholder="your name"></label>
+    <span id="versions" class="muted"></span>
+  </div>
+  <div class="modebar">CAPTURE ONLY – this station never moves the robot</div>
+  <nav id="tabs">
+    <button data-tab="preflight">Preflight</button>
+    <button data-tab="capture">Capture</button>
+    <button data-tab="review">Review</button>
+    <button data-tab="library">Library</button>
+  </nav>
+</header>
+<main>
+  <section id="tab-preflight"></section>
+  <section id="tab-capture"></section>
+  <section id="tab-review"></section>
+  <section id="tab-library"></section>
+</main>
+<div id="toasts"></div>
+<script src="/static/view3d.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
