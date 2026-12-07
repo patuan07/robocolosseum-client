@@ -7,21 +7,26 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+<div class="bg"></div>
 <header>
-  <div class="row">
-    <b id="campaign">campaign</b>
+  <div class="bar">
+    <div class="brand"><div class="logo">G1</div><div><b>Capture Station</b><span id="campaign">campaign</span></div></div>
     <label>operator <input id="operator" size="12" placeholder="your name"></label>
-    <span id="versions" class="muted"></span>
+    <div class="modebar">CAPTURE ONLY – this station never moves the robot</div>
+    <nav id="tabs">
+      <button data-tab="preflight">Preflight</button>
+      <button data-tab="capture">Capture</button>
+      <button data-tab="review">Review</button>
+      <button data-tab="library">Library</button>
+    </nav>
   </div>
-  <div class="modebar">CAPTURE ONLY – this station never moves the robot</div>
-  <nav id="tabs">
-    <button data-tab="preflight">Preflight</button>
-    <button data-tab="capture">Capture</button>
-    <button data-tab="review">Review</button>
-    <button data-tab="library">Library</button>
-  </nav>
+  <div class="sysline"><span id="versions" class="muted"></span></div>
 </header>
 <main>
+  <div class="hero hero-preflight"><div class="eyebrow">Step one · once per session</div><h1>Get ready to <em>record</em>.</h1><p>Every check should be green and every box ticked before you start.</p></div>
+  <div class="hero hero-capture"><div class="eyebrow">Step two · record</div><h1>Show the robot <em>how</em>.</h1><p>Perform the task once per take, then mark where each take starts and ends.</p></div>
+  <div class="hero hero-review"><div class="eyebrow">Step three · review</div><h1>Keep the <em>good</em> ones.</h1><p>Watch each take next to its G1 preview and give it a verdict.</p></div>
+  <div class="hero hero-library"><div class="eyebrow">Step four · library</div><h1>Everything <em>recorded</em>.</h1><p>All captures on this station and where each one stands.</p></div>
   <section id="tab-preflight"></section>
   <section id="tab-capture"></section>
   <section id="tab-review"></section>
