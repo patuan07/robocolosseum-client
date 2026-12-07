@@ -122,13 +122,42 @@ def gpu_processes() -> list[dict]:
     return out
 
 
+class VideoPreview:
+    """G1 preview of a GEM-X take, CPU only: SOMA joints (GEM-X venv), then the PICO retargeter (teleop venv)."""
+
+    def __init__(self, gemx_python: Path, joints_script: Path, teleop_python: Path, preview_script: Path):
+        self.gemx_python, self.joints_script = Path(gemx_python), Path(joints_script)
+        self.teleop_python, self.preview_script = Path(teleop_python), Path(preview_script)
+
+    def missing(self) -> list[str]:
+        return [str(p) for p in (self.gemx_python, self.joints_script, self.teleop_python, self.preview_script)
+                if not p.exists()]
+
+    def build(self, take_dir: Path, hpe: Path, clip_start: float, in_s: float, out_s: float) -> dict:
+        """Writes take_dir/preview.json and returns its report."""
+        if self.missing():
+            raise RuntimeError(f'missing: {", ".join(self.missing())}')
+        joints, out = take_dir / 'joints.npz', take_dir / 'preview.json'
+        env = {k: v for k, v in os.environ.items() if k != 'LD_LIBRARY_PATH'}
+        env['CUDA_VISIBLE_DEVICES'] = ''        # never touch the shared GPU for this
+        for cmd in (['nice', '-n', '10', str(self.gemx_python), str(self.joints_script), str(hpe), '--out', str(joints)],
+                    ['nice', '-n', '10', str(self.teleop_python), str(self.preview_script), str(joints),
+                     '--clip-start', f'{clip_start:.4f}', '--from', f'{in_s:.4f}', '--to', f'{out_s:.4f}',
+                     '--out', str(out)]):
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=env)
+            if r.returncode != 0:
+                raise RuntimeError(f'{Path(cmd[3]).name}: {r.stderr.strip()[-400:]}')
+        return json.loads(out.read_text()).get('report') or {}
+
+
 class GemxQueue:
     """One take at a time, in a background thread, so capture never waits on the GPU."""
 
     def __init__(self, store: Store, cmd_template: str = DEFAULT_GEMX_CMD, on_change=None,
-                 min_free_mb: int = GPU_MIN_FREE_MB):
+                 min_free_mb: int = GPU_MIN_FREE_MB, video_preview: VideoPreview | None = None):
         self.store, self.cmd_template, self.on_change = store, cmd_template, on_change or (lambda *_: None)
         self.min_free_mb = min_free_mb
+        self.video_preview = video_preview
         self.q: queue.Queue = queue.Queue()
         self.current = None
         threading.Thread(target=self._run, daemon=True).start()
@@ -202,5 +231,13 @@ class GemxQueue:
         for p in list((out / 'clip').glob('*.mp4')):
             browser_playable(p)
         overlays = sorted(str(p.relative_to(d)) for p in (out / 'clip').glob('*.mp4'))
-        self._set(cid, tid, state='done', finished=time.time(), hpe=str(hpe.relative_to(d)), overlays=overlays)
+        extra = {'preview': None, 'preview_error': None, 'report': None}
+        if self.video_preview:      # the overlays are useful on their own, so a failed preview doesn't fail the take
+            try:
+                extra['report'] = self.video_preview.build(d, hpe, start, take['in_s'], take['out_s'])
+                extra['preview'] = f'takes/{tid}/preview.json'
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
+                log.warning('video preview failed for %s/%s: %s', cid, tid, e)
+                extra['preview_error'] = str(e)[-500:]
+        self._set(cid, tid, state='done', finished=time.time(), hpe=str(hpe.relative_to(d)), overlays=overlays, **extra)
         self.store.log(cid, 'gemx_done', take_id=tid, overlays=overlays)

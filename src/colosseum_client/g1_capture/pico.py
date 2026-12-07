@@ -19,6 +19,8 @@ SONIC = Path.home() / 'sonic'
 DEFAULT_PYTHON = SONIC / 'GR00T-WholeBodyControl/.venv_teleop/bin/python'
 DEFAULT_WORKER = SONIC / 'scripts/capture/pico_record.py'
 DEFAULT_PREVIEW = SONIC / 'scripts/capture/pico_preview.py'
+DEFAULT_VIDEO_PREVIEW = SONIC / 'scripts/capture/video_preview.py'
+DEFAULT_GEMX_PYTHON = SONIC / 'GEM-X/.venv/bin/python'
 ROW = 214 * 8
 WORDS = {3: 'three', 2: 'two', 1: 'one'}
 

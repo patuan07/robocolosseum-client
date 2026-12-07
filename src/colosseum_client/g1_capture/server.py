@@ -24,9 +24,10 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .media import (DEFAULT_GEMX_CMD, GPU_MIN_FREE_MB, GemxQueue, check_upload, gpu_free_mb, gpu_processes,
+from .media import (DEFAULT_GEMX_CMD, GPU_MIN_FREE_MB, GemxQueue, VideoPreview, check_upload, gpu_free_mb, gpu_processes,
                     normalize, probe)
-from .pico import DEFAULT_PREVIEW, DEFAULT_PYTHON, DEFAULT_WORKER, SONIC, PicoSession, Voice
+from .pico import (DEFAULT_GEMX_PYTHON, DEFAULT_PREVIEW, DEFAULT_PYTHON, DEFAULT_VIDEO_PREVIEW, DEFAULT_WORKER, SONIC,
+                   PicoSession, Voice)
 from .store import CATEGORIES, TAKE_EDITABLE, Store
 
 log = logging.getLogger('g1_capture')
@@ -436,6 +437,9 @@ def main() -> None:
                    help='python of the teleop venv; runs the PICO worker and the preview script')
     p.add_argument('--pico-worker', type=Path, default=DEFAULT_WORKER)
     p.add_argument('--pico-preview', type=Path, default=DEFAULT_PREVIEW)
+    p.add_argument('--gemx-python', type=Path, default=DEFAULT_GEMX_PYTHON,
+                   help='python of the GEM-X venv; extracts joints for the video G1 preview (CPU)')
+    p.add_argument('--video-preview', type=Path, default=DEFAULT_VIDEO_PREVIEW)
     p.add_argument('--gemx-cmd', default=DEFAULT_GEMX_CMD, help='command template with {clip} and {out}')
     p.add_argument('--gpu-min-free-mb', type=int, default=GPU_MIN_FREE_MB)
     p.add_argument('--no-voice', action='store_true', help='no spoken cues on the laptop speaker')
@@ -443,7 +447,8 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     store = Store(a.data, campaign=a.campaign, versions=collect_versions())
     pico = PicoSession(store, python=a.teleop_python, worker=a.pico_worker, voice=Voice(enabled=not a.no_voice))
-    gemx = GemxQueue(store, a.gemx_cmd, min_free_mb=a.gpu_min_free_mb)
+    vp = VideoPreview(a.gemx_python, a.video_preview.with_name('gemx_joints.py'), a.teleop_python, a.video_preview)
+    gemx = GemxQueue(store, a.gemx_cmd, min_free_mb=a.gpu_min_free_mb, video_preview=vp)
     app = create_app(store, pico, gemx, a.teleop_python, a.pico_preview, operator=a.operator)
     print(f'G1 capture station: open http://127.0.0.1:{a.port}  (campaign {a.campaign}, data {store.root})')
     uvicorn.run(app, host='127.0.0.1', port=a.port, log_level='warning')

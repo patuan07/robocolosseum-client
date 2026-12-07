@@ -25,6 +25,8 @@ Needs the `gui` extra (FastAPI, uvicorn) and, for video, `ffmpeg` and `ffprobe` 
 | `--teleop-python` | `~/sonic/GR00T-WholeBodyControl/.venv_teleop/bin/python` | runs the PICO worker and the preview script |
 | `--pico-worker` | `~/sonic/scripts/capture/pico_record.py` | |
 | `--pico-preview` | `~/sonic/scripts/capture/pico_preview.py` | |
+| `--gemx-python` | `~/sonic/GEM-X/.venv/bin/python` | extracts SOMA joints for the video G1 preview (CPU) |
+| `--video-preview` | `~/sonic/scripts/capture/video_preview.py` | `gemx_joints.py` must sit next to it |
 | `--gemx-cmd` | GEM-X demo through `~/sonic/scripts/env.sh` | template with `{clip}` and `{out}` |
 | `--gpu-min-free-mb` | 7000 | GEM-X waits until this much GPU memory is free (the GPU is shared) |
 | `--no-voice` | off | no spoken cues on the laptop speaker |
@@ -102,10 +104,17 @@ Capture states: `recording`, `normalizing`, `ready`, `rejected`, `failed`, `empt
 `/takes`, `/takes/{tid}/process`, `/takes/{tid}/preview`, `/approve`), `/api/pico/{start,cmd,stop}`, `/media/{cid}/...`
 (`work.mp4` and `takes/**` only, with Range), WebSocket `/ws/pico` (latest-only frames at up to 30 Hz, events, stats).
 
+## G1 preview for video takes
+
+After GEM-X finishes a take, two CPU-only steps (never the GPU) build `takes/<id>/preview.json`, the same format as
+PICO takes, so the review page shows the human and the G1 side by side with the same joint-limit report:
+`gemx_joints.py` (GEM-X venv) turns `hpe_results.pt` into SOMA joint positions, then `video_preview.py` (teleop venv)
+builds segment orientations from them and runs `pico_retarget` unchanged. About 3 s for a 4 s clip. If it fails, the
+take is still `done` with its overlays and the page shows `preview_error`.
+
 ## Not built yet
 
 - No Router upload: "approve" only writes `approved.json` for lab staff. Nothing is sent anywhere.
-- No G1 preview for video takes (needs GEM-X to G1 retarget); the third panel is a placeholder.
 - No robot playback, no motion-quality scoring beyond the PICO joint-limit and tracking-gap report.
 - No authentication (local only), no multi-operator locking, no editing of an approved capture's history.
 - PICO takes can only be processed after the session is ended; the headset has no haptics, cues are spoken on the laptop.

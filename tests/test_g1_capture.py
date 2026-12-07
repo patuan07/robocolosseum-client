@@ -97,7 +97,7 @@ def station(tmp_path, monkeypatch):
     gemx = GemxQueue(store, FAKE_GEMX, min_free_mb=0)
     app = create_app(store, pico, gemx, Path(sys.executable), preview, operator='tester')
     with TestClient(app) as client:
-        client.store = store
+        client.store, client.gemx = store, gemx
         yield client
 
 
@@ -375,3 +375,46 @@ def test_overlay_reencoded_for_browser(tmp_path):
                             '-of', 'csv=p=0', str(p)], capture_output=True, text=True).stdout.strip()
     assert codec == 'h264'
     assert not list(tmp_path.glob('*.part.mp4'))
+
+
+FAKE_JOINTS = textwrap.dedent('''
+    import argparse, os
+    ap = argparse.ArgumentParser(); ap.add_argument('pt'); ap.add_argument('--out')
+    a = ap.parse_args()
+    assert os.environ['CUDA_VISIBLE_DEVICES'] == ''          # the preview never takes the shared GPU
+    open(a.out, 'w').write('joints')
+''')
+FAKE_VIDEO_PREVIEW = textwrap.dedent('''
+    import argparse, json, sys
+    ap = argparse.ArgumentParser()
+    ap.add_argument('joints'); ap.add_argument('--clip-start', type=float); ap.add_argument('--from', dest='t0', type=float)
+    ap.add_argument('--to', type=float); ap.add_argument('--out')
+    a = ap.parse_args()
+    if a.t0 > 1.5: sys.exit('no body in this range')
+    n = int((a.to - a.t0) * 30) + 1
+    json.dump({'fps': 30.0, 'from': a.t0, 'to': a.to, 'clip_start': a.clip_start, 'human_parents': [-1, 0], 'g1_parents': [-1],
+               'g1_names': ['pelvis'], 'human': [[[0, 0, 1], [0, 0, 1.5]]] * n, 'g1': [[[0, 0, 0.8]]] * n,
+               'report': {'limit_s': {'waist': 0.7}, 'gaps': [], 'missing_frames': 0, 'source': 'video'}}, open(a.out, 'w'))
+''')
+
+
+def test_video_take_gets_g1_preview_and_failure_keeps_overlays(station, video_hd, tmp_path):
+    from colosseum_client.g1_capture.media import VideoPreview
+    (tmp_path / 'gemx_joints.py').write_text(FAKE_JOINTS)
+    (tmp_path / 'video_preview.py').write_text(FAKE_VIDEO_PREVIEW)
+    py = Path(sys.executable)
+    station.gemx.video_preview = VideoPreview(py, tmp_path / 'gemx_joints.py', py, tmp_path / 'video_preview.py')
+    cid = ready_capture(station, video_hd)
+    base = f'/api/captures/{cid}'
+    good = station.post(f'{base}/takes', json={'in_s': 1.0, 'out_s': 2.0}).json()['take_id']
+    bad = station.post(f'{base}/takes', json={'in_s': 2.0, 'out_s': 2.9}).json()['take_id']
+    for tid in (good, bad):
+        station.post(f'{base}/takes/{tid}/process')
+    takes = wait_for(lambda: (lambda ts: ts if all((t['processing'] or {}).get('state') == 'done' for t in ts) else None)(
+        station.get(base).json()['takes']))
+    p = {t['take_id']: t['processing'] for t in takes}
+    assert p[good]['preview'] == f'takes/{good}/preview.json' and p[good]['report']['limit_s'] == {'waist': 0.7}
+    j = station.get(f'{base}/takes/{good}/preview').json()
+    assert j['from'] == 1.0 and j['clip_start'] == 0.0 and len(j['human']) == 31
+    assert p[bad]['preview'] is None and 'no body in this range' in p[bad]['preview_error']
+    assert p[bad]['overlays']                                                  # the overlays still came through

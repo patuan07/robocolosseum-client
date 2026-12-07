@@ -516,7 +516,11 @@ function buildVideoPlayer() {
   R.overSel = el('select', { onchange: setOverlaySrc });
   R.overVideo = el('video', { preload: 'auto', muted: true, playsInline: true });
   R.overBox = el('div', { style: 'display:none' }, el('div', { class: 'row' }, el('b', {}, 'GEM-X overlay'), R.overSel), R.overVideo);
-  R.g1Box = el('div', { class: 'placeholder', style: 'display:none' }, 'G1 preview for video takes: not built yet (needs GEM-X → G1 retarget)');
+  const g1 = newPicoView();
+  P.views = P.views.filter(v => v !== g1.view);   // driven by preview.json, not the live socket
+  R.view = g1.view;
+  R.noPreview = el('div', { class: 'muted' });
+  R.g1Box = el('div', { style: 'display:none' }, el('b', {}, 'G1 preview (blue human, orange G1)'), g1.canvas, R.noPreview);
   const frameCb = (_now, md) => { R.mediaTime = md.mediaTime; R.video.requestVideoFrameCallback(frameCb); };
   if (R.video.requestVideoFrameCallback) R.video.requestVideoFrameCallback(frameCb);
   return el('div', { class: 'panel' }, el('div', { class: 'players' }, el('div', {}, R.video), R.overBox, R.g1Box),
@@ -587,7 +591,8 @@ function draw() {
   R.playBtn.textContent = R.player.paused ? 'Play' : 'Pause';
   R.loopBtn.className = R.loop ? 'primary' : '';
   drawTimeline(t);
-  if (R.meta.kind === 'pico') drawPreview(t); else syncOverlay(t);
+  if (R.meta.kind !== 'pico') syncOverlay(t);
+  drawPreview(t);
 }
 
 function drawTimeline(t) {
@@ -661,10 +666,12 @@ async function tlUp() {
 function syncPanels() {
   if (!R.player || !R.meta) return;
   const tk = selTake(), p = tk && tk.processing;
-  if (R.meta.kind === 'pico') { loadPreview(tk); renderReport(tk); return; }
+  loadPreview(tk); renderReport(tk);
+  if (R.meta.kind === 'pico') return;
   const done = p && p.state === 'done' && (p.overlays || []).length;
   R.overBox.style.display = R.g1Box.style.display = done ? '' : 'none';
   if (!done) { R.overKey = ''; return; }
+  R.view.resize && R.view.resize();
   const key = `${tk.take_id}:${p.overlays.join()}:${p.finished}`;
   if (R.overKey === key) return;
   R.overKey = key;
@@ -689,7 +696,7 @@ function syncOverlay(t) {
 
 async function loadPreview(tk) {
   const p = tk && tk.processing;
-  const key = p && p.state === 'done' ? `${R.cid}:${tk.take_id}:${p.finished}` : '';
+  const key = p && p.state === 'done' && p.preview ? `${R.cid}:${tk.take_id}:${p.finished}` : '';
   if (key === R.previewKey) return;
   R.previewKey = key; R.preview = null; R.lastIdx = -1;
   R.view.setFrame({});
@@ -703,8 +710,10 @@ async function loadPreview(tk) {
 
 function drawPreview(t) {
   const j = R.preview, tk = selTake();
-  R.noPreview.textContent = !tk ? 'Select a take.' : j ? (tk.processing.stale ? 'Take edited since processing: process again.' : '')
-    : (tk.processing && BUSY.includes(tk.processing.state) ? 'Building the preview…' : 'Process to build the preview.');
+  const p = tk && tk.processing;
+  R.noPreview.textContent = !tk ? 'Select a take.' : j ? (p.stale ? 'Take edited since processing: process again.' : '')
+    : p && BUSY.includes(p.state) ? 'Building the preview…'
+    : p && p.preview_error ? `G1 preview failed: ${p.preview_error}` : 'Process to build the preview.';
   if (!j) return;
   const idx = Math.max(0, Math.min(j.human.length - 1, Math.round((t - j.from) * j.fps)));
   if (idx !== R.lastIdx) { R.lastIdx = idx; R.view.setFrame({ human: j.human[idx], g1: j.g1[idx] }); }
