@@ -82,7 +82,7 @@ Review tab replays `preview.json` in 3D with the joint-limit seconds per limb an
 | hold A 1 s (idle) | countdown 3-2-1, take starts at "go" |
 | hold A 1 s (recording) | stop and save (out = press start minus 0.3 s) |
 | hold B 1 s (recording or countdown) | discard the take |
-| hold B 1 s (idle) | discard the last saved take |
+| hold B 1 s (idle) | nothing; discard a saved take from the page |
 | hold X 1 s | status read-back |
 
 ## Data layout

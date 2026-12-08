@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from colosseum_client.g1_capture import media, server
+from colosseum_client.g1_capture.clips import ClipRunner
 from colosseum_client.g1_capture.media import GemxQueue, check_upload, probe
 from colosseum_client.g1_capture.pico import PicoSession, Voice
 from colosseum_client.g1_capture.server import create_app
@@ -84,6 +85,20 @@ def video_small(tmp_path_factory):
     return make_video(tmp_path_factory.mktemp('vid') / 'small.mp4', '320x240')
 
 
+FAKE_CLIP = '''
+import json, sys
+from pathlib import Path
+take = Path(sys.argv[1])
+if (take / 'fail').exists():
+    sys.exit('retargeter broke')
+(take / 'clip.rawgs.npz').write_bytes(b'clip')
+(take / 'g1points.json').write_text(json.dumps({'fps': 30.0, 'names': ['a', 'b', 'c'], 'points': [[[7, 7, 7]] * 3] * 5}))
+print('chatter')
+print(json.dumps({'frames': 10, 'start_tilt_deg': 75.0, 'problems': []}))
+'''
+
+
+
 @pytest.fixture
 def station(tmp_path, monkeypatch):
     monkeypatch.setattr(media, 'gpu_free_mb', lambda: None)
@@ -95,8 +110,11 @@ def station(tmp_path, monkeypatch):
     store = Store(tmp_path / 'data', campaign='test', versions={'client': {'commit': 'abc', 'dirty': False}})
     pico = PicoSession(store, python=Path(sys.executable), worker=worker, voice=Voice(enabled=False))
     gemx = GemxQueue(store, FAKE_GEMX, min_free_mb=0)
-    app = create_app(store, pico, gemx, Path(sys.executable), preview, operator='tester')
-    with TestClient(app) as client:
+    make_clip = tmp_path / 'make_clip.py'
+    make_clip.write_text(FAKE_CLIP)
+    clips = ClipRunner(store, python=Path(sys.executable), script=make_clip)
+    app = create_app(store, pico, gemx, Path(sys.executable), preview, operator='tester', clips=clips)
+    with TestClient(app, base_url='http://127.0.0.1:8780') as client:
         client.store, client.gemx = store, gemx
         yield client
 
@@ -248,11 +266,11 @@ def test_upload_errors(station, video_hd):
 def test_take_crud_and_validation(station, video_hd):
     cid = ready_capture(station, video_hd)
     base = f'/api/captures/{cid}/takes'
-    t = station.post(base, json={'in_s': 0.5, 'out_s': 2.0, 'label': 'wave', 'category': 'gesture', 'difficulty': 2, 'flight': False}).json()
+    t = station.post(base, json={'in_s': 0.5, 'out_s': 2.0, 'label': 'wave', 'category': 'upper-body', 'difficulty': 2}).json()
     assert t['origin'] == 'manual' and t['label'] == 'wave' and t['in_frame'] == 15 and t['verdict'] == 'pending'
     tid = t['take_id']
     assert station.patch(f'{base}/{tid}', json={'verdict': 'keep', 'out_s': 2.5}).json()['verdict'] == 'keep'
-    for bad in ({'verdict': 'great'}, {'category': 'bogus'}, {'difficulty': 5}, {'flight': 'yes'}, {'in_s': 3.0}, {'out_s': 99},
+    for bad in ({'verdict': 'great'}, {'category': 'bogus'}, {'difficulty': 5}, {'flight': True}, {'in_s': 3.0}, {'out_s': 99},
                 {'processing': {'state': 'done'}}, {'label': 3}):
         assert station.patch(f'{base}/{tid}', json=bad).status_code == 400, bad
     assert station.post(base, json={'in_s': 2, 'out_s': 1}).status_code == 400
@@ -320,6 +338,9 @@ def test_gemx_process_then_approve(station, video_hd):
     assert doc['take_ids'] == [tid] and doc['campaign'] == 'test' and 'versions' in doc
     assert station.store.verify_source(cid)                                   # nothing touched the source
     assert station.get('/api/captures').json()[0]['n_keep'] >= 1
+    clip = wait_for(lambda: [c for c in station.get('/api/captures').json()[0]['clips'] if c['state'] == 'done'])[0]
+    assert clip['take_id'] == tid and 'tilted' in clip['warnings'][0]         # approving built the G1 clip
+    assert station.post(f'{base}/clips').json()[0]['state'] == 'done'
 
 
 # ---------------------------------------------------------------- PICO session against a fake worker
@@ -342,7 +363,7 @@ def test_pico_session_end_to_end(station, tmp_path):
     cid = meta['capture_id']
     assert station.post('/api/pico/start', json={'source': 'live'}).status_code == 409
     assert station.get('/api/state').json()['pico']['running'] is True
-    with station.websocket_connect('/ws/pico') as ws:
+    with station.websocket_connect('ws://127.0.0.1:8780/ws/pico') as ws:
         seen = {}
         while not {'hello', 'frame', 'stats'} <= set(seen):
             m = ws.receive_json()
@@ -354,7 +375,7 @@ def test_pico_session_end_to_end(station, tmp_path):
             pass
         assert m['take_id'] == 't001'
     checks = {c['id']: c['ok'] for c in station.get('/api/preflight?kind=pico').json()}
-    assert checks['worker'] and checks['test_take']
+    assert checks['worker'] and 'test_take' not in checks
     done = station.post('/api/pico/stop').json()
     assert done['state'] == 'ready' and abs(done['duration'] - 3.3) < 0.01 and done['source']['sha256']
     assert station.post('/api/pico/stop').status_code == 409
@@ -367,6 +388,41 @@ def test_pico_session_end_to_end(station, tmp_path):
     prev = station.get(f'/api/captures/{cid}/takes/t001/preview').json()
     assert prev['from'] == 0.5 and len(prev['human']) == 31 and take['processing']['report']['limit_s'] == {'left arm': 1.2}
     assert station.store.verify_source(cid)
+
+
+def test_delete_moves_the_recording_to_trash(station, video_hd):
+    cid = upload(station, video_hd)
+    wait_for(lambda: station.store.meta(cid)['state'] == 'ready')
+    tid = station.post(f'/api/captures/{cid}/takes', json={'in_s': 0.5, 'out_s': 1.5}).json()['take_id']
+    station.store.update_take(cid, tid, processing={'state': 'running'})
+    r = wait_for(lambda: station.delete(f'/api/captures/{cid}'))
+    assert r.status_code == 409 and 'processed' in r.json()['detail']
+    station.store.update_take(cid, tid, processing=None)
+    assert station.delete(f'/api/captures/{cid}').status_code == 200
+    assert station.get('/api/captures').json() == [] and station.get(f'/api/captures/{cid}').status_code == 404
+    assert (station.store.root / '.trash' / cid / 'source.mp4').exists()
+    assert station.delete(f'/api/captures/{cid}').status_code == 404
+
+
+def test_the_running_pico_session_cannot_be_deleted(station):
+    cid = station.post('/api/pico/start', json={'source': 'live'}).json()['capture_id']
+    assert station.delete(f'/api/captures/{cid}').status_code == 409
+    station.post('/api/pico/stop')
+    assert station.delete(f'/api/captures/{cid}').status_code == 200
+
+
+def test_pico_data_state(tmp_path):
+    pico = PicoSession(Store(tmp_path), voice=Voice(enabled=False))
+    pico.proc = type('Alive', (), {'poll': lambda self: None})()
+    assert pico.data_state() == 'none'
+    pico.stats, pico.stats_at = {'hz': 88.0, 'body': True}, time.time()
+    assert pico.data_state() == 'ok'
+    pico.stats = {'hz': 88.0, 'body': False}
+    assert pico.data_state() == 'no_body'
+    pico.stats = {'hz': 0.0, 'body': True}
+    assert pico.data_state() == 'none'
+    pico.stats, pico.stats_at = {'hz': 88.0, 'body': True}, time.time() - 10
+    assert pico.data_state() == 'none'
 
 
 def test_pico_unavailable_reports_problem(tmp_path):
@@ -430,3 +486,74 @@ def test_video_take_gets_g1_preview_and_failure_keeps_overlays(station, video_hd
     assert j['from'] == 1.0 and j['clip_start'] == 0.0 and len(j['human']) == 31
     assert p[bad]['preview'] is None and 'no body in this range' in p[bad]['preview_error']
     assert p[bad]['overlays']                                                  # the overlays still came through
+
+
+def test_g1_clip_job_status_staleness_and_retry(tmp_path):
+    script = tmp_path / 'make_clip.py'
+    script.write_text(FAKE_CLIP)
+    store = Store(tmp_path / 'data', campaign='test', versions={})
+    cid = store.create('pico')['capture_id']
+    tid = store.add_take(cid, 1.0, 2.0, 'manual')['take_id']
+    runner = ClipRunner(store, python=Path(sys.executable), script=script)
+    assert runner.status(cid, tid) == {'state': 'none'}
+    assert not (store.path(cid) / 'takes' / tid).exists()                       # asking creates nothing
+
+    def settled_clip():
+        s = runner.status(cid, tid)
+        return s if s['state'] in ('done', 'failed') else None
+
+    (store.take_dir(cid, tid) / 'fail').write_text('')
+    runner.submit(cid, tid)
+    failed = wait_for(settled_clip)
+    assert failed['state'] == 'failed' and 'retargeter broke' in failed['error']
+    (store.take_dir(cid, tid) / 'fail').unlink()
+    runner.submit(cid, tid)                                                     # a failed build can be retried
+    done = wait_for(settled_clip)
+    assert done['state'] == 'done' and 'tilted 75 degrees' in done['warnings'][0]
+    assert runner.submit(cid, tid)['finished'] == done['finished']              # not built twice
+    store.update_take(cid, tid, out_s=2.5)
+    assert runner.status(cid, tid) == {'state': 'none'}                         # edited take: out of date
+    with pytest.raises(KeyError):
+        runner.status(cid, 't999')
+
+
+# ---------------------------------------------------------------- fixes: clip preview, restarts, event times
+def test_review_preview_shows_the_clip_the_policy_gets(station, tmp_path):
+    rec = tmp_path / 'rec.bin'
+    rec.write_bytes(b'x')
+    cid = station.post('/api/pico/start', json={'source': str(rec)}).json()['capture_id']
+    wait_for(lambda: (station.store.path(cid) / 'source.bin').exists())
+    time.sleep(0.5)
+    station.post('/api/pico/stop')
+    base = f'/api/captures/{cid}'
+    tid = station.post(f'{base}/takes', json={'in_s': 0.5, 'out_s': 1.5}).json()['take_id']
+    station.post(f'{base}/takes/{tid}/process')
+    take = wait_for(lambda: next((t for t in station.get(base).json()['takes']
+                                  if (t.get('g1clip') or {}).get('state') == 'done'), None))      # no approval needed
+    assert take['g1clip']['warnings'] and 'g1clip' not in station.store.takes(cid)[0]
+    doc = station.get(f'{base}/takes/{tid}/preview').json()
+    assert doc['g1_source'] == 'clip' and len(doc['g1']) == len(doc['human']) and doc['g1'][-1] == [[7, 7, 7]] * 3
+    station.patch(f'{base}/takes/{tid}', json={'out_s': 1.4})                  # edited: that clip no longer applies
+    assert station.get(f'{base}/takes/{tid}/preview').json()['g1_source'] == 'estimate'
+
+
+def test_restart_frees_takes_left_queued_or_running(tmp_path):
+    store = Store(tmp_path / 'data')
+    cid = store.create('pico')['capture_id']
+    for state in ('queued', 'running', 'waiting_gpu', 'done'):
+        tid = store.add_take(cid, 0, 1, origin='manual')['take_id']
+        store.update_take(cid, tid, processing={'state': state})
+    preview = tmp_path / 'p.py'
+    preview.write_text('')
+    create_app(store, PicoSession(store, voice=Voice(enabled=False)), GemxQueue(store, 'true'), Path(sys.executable), preview)
+    jobs = [t['processing'] for t in store.takes(cid)]
+    assert [j['state'] for j in jobs] == ['failed', 'failed', 'failed', 'done']
+    assert 'restarted' in jobs[0]['error']
+
+
+def test_event_log_keeps_the_clock_time(tmp_path):
+    store = Store(tmp_path / 'data')
+    cid = store.create('pico')['capture_id']
+    store.log(cid, 'pico_take_saved', t=1.5)
+    e = json.loads((store.path(cid) / 'events.jsonl').read_text().splitlines()[-1])
+    assert e['t_session'] == 1.5 and e['t'] > 1e9

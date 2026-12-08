@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import json
+import os
 import logging
 import shutil
 import struct
@@ -52,6 +53,11 @@ def verdict_words(take_no: int, report: dict | None) -> tuple[str, list[str]]:
     return text, issues
 
 
+# Retargeting is many tiny matrix operations: with one BLAS thread per core they mostly wait on each other
+# (measured: 159 s instead of 3 s for one preview, and a live session using 13 of 16 cores).
+ONE_THREAD = {'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'}
+
+
 class PicoSession:
     def __init__(self, store: Store, python: Path = DEFAULT_PYTHON, worker: Path = DEFAULT_WORKER,
                  voice: Voice | None = None):
@@ -63,11 +69,11 @@ class PicoSession:
         self.frame: dict | None = None
         self.frame_seq = 0
         self.stats: dict | None = None
+        self.stats_at = 0.0
         self.hz_hist: collections.deque = collections.deque(maxlen=10)
         self.events: collections.deque = collections.deque(maxlen=500)
         self.seq = 0
         self.lock = threading.Lock()
-        self.test_take_ok = False
         self.ended = False
 
     # ---------------------------------------------------------------- control
@@ -83,6 +89,14 @@ class PicoSession:
             missing.append(f'PICO worker not found: {self.worker}')
         return missing
 
+    def data_state(self) -> str:
+        """'ok', 'no_body' (frames without body tracking) or 'none' (nothing is arriving). The worker reports once
+        a second; if it stops reporting, its last numbers say nothing about now."""
+        s = self.stats
+        if not self.running or not s or time.time() - self.stats_at > 3 or not s.get('hz'):
+            return 'none'
+        return 'ok' if s.get('body') else 'no_body'
+
     def start(self, source: str = 'live', operator: str = '', note: str = '') -> dict:
         if self.running:
             raise RuntimeError('a PICO session is already running')
@@ -94,11 +108,12 @@ class PicoSession:
         out = self.store.path(self.cid)
         self.hello = self.frame = self.stats = None
         self.hz_hist.clear()
-        self.test_take_ok = False
+        self.stats_at = 0.0
         self.ended = False
         self.proc = subprocess.Popen([str(self.python), '-u', str(self.worker), '--out', str(out), '--source', source],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=open(out / 'worker.log', 'w'), text=True, bufsize=1)
+                                     stderr=open(out / 'worker.log', 'w'), text=True, bufsize=1,
+                                     env={**os.environ, **ONE_THREAD})
         threading.Thread(target=self._reader, args=(self.proc, self.cid), daemon=True).start()
         self.store.log(self.cid, 'pico_session_started', source=source)
         self._event({'type': 'session_started', 'capture_id': self.cid, 'source': source})
@@ -181,7 +196,7 @@ class PicoSession:
         if typ == 'hello':
             self.hello = e
         elif typ == 'stats':
-            self.stats = e
+            self.stats, self.stats_at = e, time.time()
             self.hz_hist.append(e['hz'])
             return
         elif typ == 'countdown':
@@ -199,7 +214,6 @@ class PicoSession:
             n = int(t['take_id'][1:])
             text, issues = verdict_words(n, e.get('report'))
             e['issues'], e['take_id'] = issues, t['take_id']
-            self.test_take_ok = True
             self.voice.say(text)
         elif typ == 'take_discarded':
             tk = e['take']
@@ -226,16 +240,15 @@ class PicoSession:
     def preflight(self) -> list[dict]:
         s = self.stats or {}
         hz = min(self.hz_hist) if len(self.hz_hist) >= 5 else None
-        h = s.get('standing_h')
+        data = self.data_state()
+        h = s.get('standing_h') if data != 'none' else None    # an old frame says nothing about now
         return [
             {'id': 'worker', 'label': 'PICO worker running', 'ok': self.running,
              'detail': 'start a session' if not self.running else self.cid},
-            {'id': 'body', 'label': 'Body tracking data arriving', 'ok': bool(s.get('body')),
+            {'id': 'body', 'label': 'Body tracking data arriving', 'ok': data == 'ok',
              'detail': 'open XRoboToolkit on the headset; wearer in view of the trackers'},
             {'id': 'rate', 'label': 'Link at ≥ 85 Hz for 5 s', 'ok': hz is not None and hz >= 85,
              'detail': f'lowest of last 5 s: {hz} Hz' if hz is not None else 'measuring…'},
             {'id': 'standing', 'label': 'Standing check (pelvis 0.8–0.9 m above ankles)',
              'ok': h is not None and 0.8 <= h <= 0.9, 'detail': f'{h} m' if h is not None else 'no data'},
-            {'id': 'test_take', 'label': 'Test take done (hold A, countdown, hold A)', 'ok': self.test_take_ok,
-             'detail': 'doubles as the wearer\'s 30-second training'},
         ]

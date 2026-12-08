@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import shutil
 import subprocess
 import threading
@@ -21,13 +22,20 @@ from pathlib import Path
 import uvicorn
 from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from .camera import Camera
+from .clips import ClipRunner
+from .controllers import mock_controllers, real_controllers
+from .gemx_remote import RemoteGemx
 from .media import (DEFAULT_GEMX_CMD, GPU_MIN_FREE_MB, GemxQueue, VideoPreview, check_upload, gpu_free_mb, gpu_processes,
                     normalize, probe)
-from .pico import (DEFAULT_GEMX_PYTHON, DEFAULT_PREVIEW, DEFAULT_PYTHON, DEFAULT_VIDEO_PREVIEW, DEFAULT_WORKER, SONIC,
-                   PicoSession, Voice)
+from .pico import (DEFAULT_GEMX_PYTHON, DEFAULT_PREVIEW, DEFAULT_PYTHON, DEFAULT_VIDEO_PREVIEW, DEFAULT_WORKER, ONE_THREAD,
+                   SONIC, PicoSession, Voice)
+from .robot import robot_controllers
+from .rollout import Rollout
+from .router_client import RouterLink
 from .store import CATEGORIES, TAKE_EDITABLE, Store
 
 log = logging.getLogger('g1_capture')
@@ -45,6 +53,38 @@ MANUAL = {
     'pico': [('battery', 'Headset and controller batteries are OK'),
              ('calibration', 'Body calibration done for this wearer')],
 }
+
+
+# ---------------------------------------------------------------- who may talk to the station
+def own_page(host: str, origin: str | None, changes: bool) -> bool:
+    """The server listens on loopback only, but every web page open in a browser on this PC can still send to it.
+    Accept only a loopback Host (not a foreign domain pointed at 127.0.0.1; any port, for ssh -L), and for anything
+    that can change something, no Origin (not a browser) or the Origin of the page this server served."""
+    name = host if host.endswith(']') else host.rsplit(':', 1)[0]
+    if name not in ('127.0.0.1', 'localhost', '[::1]'):
+        return False
+    return not changes or origin is None or origin in (f'http://{host}', f'https://{host}')
+
+
+class OwnPageOnly:
+    """ASGI middleware: applies own_page() to HTTP requests and websockets."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] in ('http', 'websocket'):
+            headers = {k: v.decode('latin-1') for k, v in scope['headers'] if k in (b'host', b'origin')}
+            changes = scope['type'] == 'websocket' or scope['method'] not in ('GET', 'HEAD')
+            if not own_page(headers.get(b'host', ''), headers.get(b'origin'), changes):
+                log.warning('refused %s from origin %s, host %s', scope['path'], headers.get(b'origin'), headers.get(b'host'))
+                if scope['type'] == 'websocket':
+                    await send({'type': 'websocket.close', 'code': 1008})
+                else:
+                    detail = 'refused: open the station at http://127.0.0.1:<port>; other web pages may not use it'
+                    await JSONResponse({'detail': detail}, status_code=403)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 # ---------------------------------------------------------------- versions pinned into every capture
@@ -76,6 +116,7 @@ class PreviewRunner:
     def __init__(self, store: Store, python: Path, script: Path):
         self.store, self.python, self.script = store, Path(python), Path(script)
         self.pool = ThreadPoolExecutor(max_workers=1)
+        self.on_done = lambda cid, tid: None
 
     def submit(self, cid: str, tid: str) -> dict:
         t = self.store.update_take(cid, tid, processing={'state': 'queued', 'queued': time.time()})
@@ -92,17 +133,97 @@ class PreviewRunner:
             out = self.store.take_dir(cid, tid) / 'preview.json'
             self._set(cid, tid, state='running', started=time.time(), in_s=take['in_s'], out_s=take['out_s'],
                       stale=False, error=None)
-            r = subprocess.run([str(self.python), str(self.script), str(self.store.path(cid) / 'source.bin'),
+            r = subprocess.run(['nice', '-n', '10', str(self.python), str(self.script), str(self.store.path(cid) / 'source.bin'),
                                 '--from', str(take['in_s']), '--to', str(take['out_s']), '--out', str(out)],
-                               capture_output=True, text=True, timeout=900)
+                               capture_output=True, text=True, timeout=900, env={**os.environ, **ONE_THREAD})
             if r.returncode != 0 or not out.exists():
                 raise RuntimeError(r.stderr.strip()[-500:] or f'preview exited with {r.returncode}')
             report = json.loads(out.read_text()).get('report')
             self._set(cid, tid, state='done', finished=time.time(), preview=f'takes/{tid}/preview.json', report=report)
+            self.on_done(cid, tid)
         except (OSError, RuntimeError, ValueError, StopIteration, subprocess.SubprocessError) as e:
             log.exception('preview job failed')
             with contextlib.suppress(KeyError):     # the take may have been deleted meanwhile
                 self._set(cid, tid, state='failed', error=str(e)[-500:], finished=time.time())
+
+
+# ---------------------------------------------------------------- rollout routes (see rollout.py)
+def add_rollout_routes(app: FastAPI, ro: Rollout, operator: str) -> None:
+    stopper = ThreadPoolExecutor(max_workers=4, thread_name_prefix='estop')   # STOP never waits for other requests
+
+    async def stop_now() -> dict:
+        return await asyncio.get_running_loop().run_in_executor(stopper, ro.stop)
+
+    @app.post('/api/rollout/stop')
+    async def rollout_stop():
+        return await stop_now()
+
+    @app.get('/api/rollout')
+    def rollout_state():
+        return ro.public()
+
+    @app.get('/api/rollout/setup')
+    def rollout_setup(input: str = ''):
+        return ro.setup(input or None)
+
+    @app.post('/api/rollout/new')
+    def rollout_new(body: dict = Body(...)):
+        return ro.new(str(body.get('capture_id')), str(body.get('take_id')), str(body.get('operator') or operator),
+                      str(body.get('input') or '') or None)
+
+    @app.post('/api/rollout/reset')
+    def rollout_reset(body: dict = Body(...)):
+        ro.heartbeat()
+        return ro.reset(str(body.get('side')), body.get('ack') is True)
+
+    def command(fn):
+        return lambda: fn()
+
+    for name in ('confirm', 'start', 'freeze', 'resume', 'end', 'release', 'discard'):
+        app.post(f'/api/rollout/{name}', name=f'rollout_{name}')(command(getattr(ro, name)))
+
+    @app.post('/api/rollout/score')
+    def rollout_score(body: dict = Body(...)):
+        return ro.score(body)
+
+    @app.get('/api/rollout/reference')
+    def rollout_reference(capture_id: str, take_id: str):
+        return FileResponse(ro.reference(capture_id, take_id), media_type='video/mp4', headers={'Cache-Control': 'no-cache'})
+
+    @app.get('/api/rollout/video/{side}')
+    def rollout_video(side: str):
+        return FileResponse(ro.video_path(side), media_type='video/mp4', headers={'Cache-Control': 'no-store'})
+
+    @app.get('/api/camera/frame')
+    async def camera_frame():
+        """The newest picture of the camera that films the robot."""
+        jpeg = ro.camera.frame() if ro.camera else None
+        if jpeg is None:
+            return Response(status_code=503)
+        return Response(jpeg, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+
+    @app.websocket('/ws/rollout')
+    async def ws_rollout(ws: WebSocket):
+        """State to the page; heartbeat and STOP from it. STOP over this socket cannot queue behind HTTP requests."""
+        await ws.accept()
+
+        async def push():
+            while True:
+                await ws.send_json(await run_in_threadpool(ro.public))
+                await asyncio.sleep(0.2)
+
+        task = asyncio.create_task(push())
+        try:
+            while True:
+                kind = (await ws.receive_json()).get('type')
+                if kind == 'hb':
+                    ro.heartbeat()
+                elif kind == 'stop':
+                    await stop_now()
+        except (WebSocketDisconnect, RuntimeError, OSError, ValueError):
+            return
+        finally:
+            task.cancel()
 
 
 # ---------------------------------------------------------------- helpers
@@ -117,8 +238,6 @@ def _take_fields(body: dict, meta: dict) -> dict:
         raise ValueError(f'not editable: {sorted(bad)}')
     if body.get('difficulty') not in (None, 1, 2, 3):
         raise ValueError('difficulty must be 1, 2, 3 or null')
-    if body.get('flight') not in (None, True, False):
-        raise ValueError('flight must be true, false or null')
     for k in ('label', 'note'):
         if k in body and not isinstance(body[k], str):
             raise ValueError(f'{k} must be text')
@@ -153,16 +272,29 @@ class GpuInfo:
 
 # ---------------------------------------------------------------- app
 def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python: Path, preview_script: Path,
-               operator: str = '') -> FastAPI:
+               operator: str = '', rollout: Rollout | None = None, clips: ClipRunner | None = None) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         yield
         if pico.proc is not None:
             await run_in_threadpool(pico.stop)      # finalizes the recording, never leaves a half-written source
+        if rollout is not None:
+            await run_in_threadpool(rollout.shutdown)   # shuts down the simulator session it started
 
     app = FastAPI(title='G1 capture station', lifespan=lifespan)
+    app.add_middleware(OwnPageOnly)
+    store.fail_interrupted(BUSY, 'interrupted: the station was restarted. Press Process again.')
     previews = PreviewRunner(store, preview_python, preview_script)
+
+    def clip_after_processing(cid: str, tid: str) -> None:
+        """Build the clip right away, so that Review shows what the policy will get, not only the quick estimate."""
+        if clips is not None:
+            with contextlib.suppress(KeyError, RuntimeError):     # deleted take, or an older build still running
+                clips.submit(cid, tid, rebuild=True)
+
+    previews.on_done = gemx.on_done = clip_after_processing
     gpu = GpuInfo()
+    ingesting: set[str] = set()       # videos being converted right now
 
     @app.exception_handler(KeyError)
     async def _not_found(_req, e: KeyError):
@@ -227,11 +359,61 @@ def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python:
 
     @app.get('/api/captures')
     def list_captures():
-        return store.list()
+        captures = store.list()
+        if clips is not None:
+            for c in captures:
+                if c.get('approved_takes'):
+                    c['clips'] = clip_states(c['capture_id'], c['approved_takes'])
+        return captures
+
+    def clip_states(cid: str, take_ids: list[str]) -> list[dict]:
+        have = {t['take_id'] for t in store.takes(cid)}
+        return [{'take_id': t, **{k: v for k, v in clips.status(cid, t).items() if k in ('state', 'error', 'warnings')}}
+                for t in take_ids if t in have]
+
+    def build_clips(cid: str, take_ids: list[str]) -> None:
+        for tid in take_ids:
+            with contextlib.suppress(KeyError, RuntimeError):     # deleted take, or an older build still running
+                clips.submit(cid, tid)
+
+    @app.post('/api/captures/{cid}/clips')
+    def make_clips(cid: str):
+        """Build (or retry) the missing G1 clips of the approved takes."""
+        if clips is None:
+            raise RuntimeError('G1 clips are not enabled on this server')
+        approved = store.meta(cid).get('approved_takes')
+        if not approved:
+            raise RuntimeError('approve the capture first')
+        build_clips(cid, approved)
+        return clip_states(cid, approved)
 
     @app.get('/api/captures/{cid}')
     def get_capture(cid: str):
-        return {'meta': store.meta(cid), 'takes': store.takes(cid)}
+        takes = store.takes(cid)
+        for t in takes if clips is not None else []:      # added to the answer only, never saved
+            job = t.get('processing') or {}
+            if job.get('state') != 'done':
+                continue
+            s = clips.status(cid, t['take_id'])
+            t['g1clip'] = {k: s.get(k) for k in ('state', 'error', 'warnings')}
+            if s['state'] == 'done' and 'limit_s' in (s.get('report') or {}):     # the clip's, not the estimate's
+                t['processing'] = {**job, 'report': {**(job.get('report') or {}), 'limit_s': s['report']['limit_s']}}
+        return {'meta': store.meta(cid), 'takes': takes}
+
+    @app.delete('/api/captures/{cid}')
+    def delete_capture(cid: str):
+        """Move a recording to <data>/.trash, unless something is still working on it."""
+        takes = store.takes(cid)
+        if pico.proc is not None and pico.cid == cid:
+            raise RuntimeError('this is the running PICO session: end it first')
+        if cid in ingesting:
+            raise RuntimeError('the video is still being converted; try again when it is done')
+        if any((t.get('processing') or {}).get('state') in BUSY for t in takes) or (
+                clips is not None and any(c == cid for c, _ in list(clips.busy))):
+            raise RuntimeError('a take of this recording is being processed; try again when it is done')
+        if rollout is not None and rollout.uses(cid):
+            raise RuntimeError('the open evaluation uses this recording: finish or discard it first')
+        return {'moved_to': str(store.trash(cid))}
 
     @app.put('/api/captures/{cid}/source')
     async def put_source(cid: str, request: Request, ext: str):
@@ -260,6 +442,7 @@ def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python:
             raise ValueError('empty upload')
         meta = await run_in_threadpool(store.finalize_source, cid, name)
         meta = store.update_meta(cid, state='normalizing')
+        ingesting.add(cid)
         threading.Thread(target=ingest, args=(cid, path), daemon=True).start()
         return meta
 
@@ -285,6 +468,8 @@ def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python:
             log.exception('ingest failed')
             store.log(cid, 'ingest_failed', error=str(e))
             store.update_meta(cid, state='failed', error=str(e)[-500:])
+        finally:
+            ingesting.discard(cid)
 
     def clamp_markers(cid: str, dur: float) -> None:
         """Live markers may have been added before the duration was known."""
@@ -350,7 +535,14 @@ def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python:
         path = store.take_dir(cid, tid) / 'preview.json'
         if not path.exists():
             raise KeyError('preview (process the take first)')
-        return FileResponse(path, media_type='application/json', headers={'Cache-Control': 'no-cache'})
+        doc = json.loads(path.read_text())
+        doc['g1_source'] = 'estimate'
+        clip = clips.points(cid, tid) if clips is not None else None
+        if clip and clip['points'] and clip['names'] == doc.get('g1_names'):
+            pts = clip['points']        # same 30 Hz grid from the take's in point; hold the last pose if shorter
+            doc['g1'] = [pts[min(i, len(pts) - 1)] for i in range(len(doc['human']))]
+            doc['g1_source'] = 'clip'
+        return JSONResponse(doc, headers={'Cache-Control': 'no-cache'})
 
     @app.get('/media/{cid}/{path:path}')
     def media(cid: str, path: str):
@@ -376,11 +568,14 @@ def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python:
         now = time.time()
         doc = {'capture_id': cid, 'campaign': store.campaign, 'versions': store.versions, 'approved_by': by,
                'approved_at': now, 'take_ids': [t['take_id'] for t in kept],
-               'takes': [{k: t[k] for k in ('take_id', 'in_s', 'out_s', 'label', 'category', 'difficulty', 'flight')}
+               'takes': [{k: t[k] for k in ('take_id', 'in_s', 'out_s', 'label', 'category', 'difficulty')}
                          for t in kept]}
         (store.path(cid) / 'approved.json').write_text(json.dumps(doc, indent=1))
         store.log(cid, 'approved', approved_by=by, take_ids=doc['take_ids'])
-        return store.update_meta(cid, approved_by=by, approved_at=now, approved_takes=doc['take_ids'])
+        meta = store.update_meta(cid, approved_by=by, approved_at=now, approved_takes=doc['take_ids'])
+        if clips is not None:
+            build_clips(cid, doc['take_ids'])
+        return meta
 
     # ------------------------------------------------------------ PICO
     @app.post('/api/pico/start')
@@ -422,10 +617,14 @@ def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python:
                 if time.time() - last_stats >= 1.0:
                     last_stats = time.time()
                     await ws.send_text(json.dumps({**(pico.stats or {}), 'type': 'stats', 'running': pico.running,
+                                                   'data': pico.data_state(),
                                                    'capture_id': pico.cid}))
                 await asyncio.sleep(1 / WS_HZ)
         except (WebSocketDisconnect, RuntimeError, OSError):
             return
+
+    if rollout is not None:
+        add_rollout_routes(app, rollout, operator)
 
     app.mount('/static', StaticFiles(directory=STATIC), name='static')
     return app
@@ -446,14 +645,38 @@ def main() -> None:
     p.add_argument('--video-preview', type=Path, default=DEFAULT_VIDEO_PREVIEW)
     p.add_argument('--gemx-cmd', default=DEFAULT_GEMX_CMD, help='command template with {clip} and {out}')
     p.add_argument('--gpu-min-free-mb', type=int, default=GPU_MIN_FREE_MB)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--real-robot', action='store_true',
+                      help='Rollout tab runs the clip controllers ON THE REAL G1 (lab lead OK, physical e-stop, gantry)')
+    mode.add_argument('--robot-sim', action='store_true',
+                      help='the same steps and screens as --real-robot, against the simulator (practice)')
+    mode.add_argument('--mock-rollout', action='store_true',
+                   help='Rollout tab uses MOCK controllers (no robot, no simulator): UI development only')
+    p.add_argument('--router', default='', metavar='URL',
+                   help='a router picks the A/B pair and keeps results (see g1_capture/router.py); default: all local')
+    p.add_argument('--gemx-remote', action='store_true',
+                   help='GEM-X is done by a gemx_worker.py that takes jobs from --router; default: this station runs it')
+    p.add_argument('--camera', default='', metavar='DEVICE',
+                   help='the camera that films robot rollouts (--real-robot/--robot-sim); default: the RealSense D405')
+    p.add_argument('--no-camera', action='store_true', help='do not film robot rollouts')
     p.add_argument('--no-voice', action='store_true', help='no spoken cues on the laptop speaker')
     a = p.parse_args()
+    if a.gemx_remote and not a.router:
+        p.error('--gemx-remote needs --router')
     logging.basicConfig(level=logging.INFO)
     store = Store(a.data, campaign=a.campaign, versions=collect_versions())
     pico = PicoSession(store, python=a.teleop_python, worker=a.pico_worker, voice=Voice(enabled=not a.no_voice))
     vp = VideoPreview(a.gemx_python, a.video_preview.with_name('gemx_joints.py'), a.teleop_python, a.video_preview)
-    gemx = GemxQueue(store, a.gemx_cmd, min_free_mb=a.gpu_min_free_mb, video_preview=vp)
-    app = create_app(store, pico, gemx, a.teleop_python, a.pico_preview, operator=a.operator)
+    gemx = GemxQueue(store, a.gemx_cmd, min_free_mb=a.gpu_min_free_mb, video_preview=vp,
+                     remote=RemoteGemx(a.router) if a.gemx_remote else None)
+    clips = ClipRunner(store)
+    controllers = (mock_controllers() if a.mock_rollout else
+                   robot_controllers(sim=a.robot_sim) if a.real_robot or a.robot_sim else real_controllers())
+    camera = Camera(a.camera) if (a.real_robot or a.robot_sim) and not a.no_camera else None
+    rollout = Rollout(store, controllers, clips=clips, router=RouterLink(a.router) if a.router else None,
+                      camera=camera)
+    app = create_app(store, pico, gemx, a.teleop_python, a.pico_preview, operator=a.operator, rollout=rollout,
+                     clips=clips)
     print(f'G1 capture station: open http://127.0.0.1:{a.port}  (campaign {a.campaign}, data {store.root})')
     uvicorn.run(app, host='127.0.0.1', port=a.port, log_level='warning')
 

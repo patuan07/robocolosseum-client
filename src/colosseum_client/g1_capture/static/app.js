@@ -1,4 +1,4 @@
-// G1 capture station page: Preflight, Capture, Review, Library. No frameworks.
+// G1 capture station page: Preflight, Capture, Review, Library (Rollout is in rollout.js). No frameworks.
 'use strict';
 
 const FPS = 30;
@@ -108,17 +108,19 @@ function showTab(name) {
   if (name === 'capture') showCapture();
   if (name === 'review') loadReview();
   if (name === 'library') loadLibrary();
+  if (name === 'rollout') roShow();
+  roStopButton();
 }
 
 // ------------------------------------------------------------------ live PICO state (one websocket for the page)
 const P = { hello: null, frame: null, state: 'idle', recIn: 0, goAt: 0, saved: 0, flashUntil: 0, flashText: '',
-            running: false, cid: null, events: [], seq: 0, views: [], logs: [], banners: [] };
+            running: false, data: 'none', cid: null, events: [], seq: 0, views: [], logs: [], banners: [] };
 
 function connectPico() {
   const ws = new WebSocket(`ws://${location.host}/ws/pico`);
-  ws.onopen = () => { P.seq = 0; P.saved = 0; P.events = []; P.logs.forEach(l => l.replaceChildren()); };
+  ws.onopen = () => { P.lost = false; P.seq = 0; P.saved = 0; P.events = []; P.logs.forEach(l => l.replaceChildren()); };
   ws.onmessage = m => handlePico(JSON.parse(m.data));
-  ws.onclose = () => setTimeout(connectPico, 1500);
+  ws.onclose = () => { P.lost = true; updateBanner(); setTimeout(connectPico, 1500); };
 }
 
 function handlePico(m) {
@@ -130,7 +132,7 @@ function handlePico(m) {
     return;
   }
   if (m.type === 'stats') {
-    P.running = m.running; P.cid = m.capture_id; P.state = m.state || P.state;
+    P.running = m.running; P.data = m.data; P.cid = m.capture_id; P.state = m.state || P.state;
     updateBanner();
     return;
   }
@@ -170,12 +172,16 @@ function eventText(e) {
 
 function updateBanner() {
   let text = 'NO SESSION', cls = '';
-  if (P.running) {
+  const noData = { none: 'NO HEADSET DATA', no_body: 'NO BODY TRACKING' }[P.data];
+  if (P.lost) { text = 'STATION NOT REACHABLE'; cls = 'nodata'; }
+  else if (P.running && noData) {
+    text = `${{ countdown: 'COUNTDOWN', recording: '● REC' }[P.state] || 'IDLE'} - ${noData}`; cls = 'nodata';
+  } else if (P.running) {
     const t = P.frame ? P.frame.t : 0;
     if (P.state === 'countdown') { const n = Math.ceil(P.goAt - t); text = n > 0 ? String(n) : 'GO'; cls = 'count'; }
     else if (P.state === 'recording') { const s = Math.max(0, t - P.recIn); text = `● REC ${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`; cls = 'rec'; }
     else if (performance.now() < P.flashUntil) { text = P.flashText; cls = 'saved'; }
-    else text = 'IDLE';
+    else text = 'IDLE - WAITING FOR RECORDING';
   }
   P.banners.forEach(b => { b.textContent = text; b.className = `banner ${cls}`; });
   document.querySelectorAll('.pico-count').forEach(c => { c.textContent = `takes saved this session: ${P.saved}`; });
@@ -227,7 +233,6 @@ function renderPreflightExtra() {
     el('div', { class: 'row' },
       el('button', { onclick: () => act(async () => { await api('POST', '/api/pico/start', { source: replay.value.trim() || 'live', operator: operator() }); refreshPreflight(); }) }, 'Start PICO session'),
       replay, el('span', { class: 'muted' }, 'The checks need the worker running; the session continues into Capture.')),
-    el('div', { class: 'row', style: 'margin-top:8px' }, el('b', {}, 'Test take:'), picoTakeButtons(), 'or hold A on the controller, hold A again to stop.'),
     newBanner(), newLog());
   updateBanner();
 }
@@ -284,7 +289,7 @@ function buildCapture() {
         el('div', { class: 'panel' }, el('h3', {}, 'Headset'),
           el('div', {}, 'hold ', el('kbd', {}, 'A'), ' 1 s: start take (3-2-1 countdown)'),
           el('div', {}, 'hold ', el('kbd', {}, 'A'), ' 1 s while recording: stop and save'),
-          el('div', {}, 'hold ', el('kbd', {}, 'B'), ' 1 s: discard the take (idle: the last one)'),
+          el('div', {}, 'hold ', el('kbd', {}, 'B'), ' 1 s while recording: throw away this take'),
           el('div', {}, 'hold ', el('kbd', {}, 'X'), ' 1 s: status read-back')),
         el('div', { class: 'panel' }, el('h3', {}, 'Events'), newLog()))));
   C.view = view;
@@ -473,7 +478,7 @@ function buildReview(ready) {
   R.tbody = el('tbody');
   const takesPanel = el('div', { class: 'panel' }, el('h3', {}, 'Takes'),
     el('div', { style: 'overflow-x:auto' }, el('table', {},
-      el('thead', {}, el('tr', {}, ...['', 'take', 'in', 'out', 'len', 'label', 'category', 'diff', 'flight', 'verdict', '', 'processing', '']
+      el('thead', {}, el('tr', {}, ...['', 'take', 'in', 'out', 'len', 'label', 'category', 'diff', 'verdict', '', 'processing', '']
         .map(h => el('th', {}, h)))), R.tbody)));
   R.report = el('div', { class: 'panel', style: 'display:none' });
   R.takesSig = '';
@@ -520,7 +525,8 @@ function buildVideoPlayer() {
   P.views = P.views.filter(v => v !== g1.view);   // driven by preview.json, not the live socket
   R.view = g1.view;
   R.noPreview = el('div', { class: 'muted' });
-  R.g1Box = el('div', { style: 'display:none' }, el('b', {}, 'G1 preview (blue human, orange G1)'), g1.canvas, R.noPreview);
+  R.g1Source = el('div', {});
+  R.g1Box = el('div', { style: 'display:none' }, el('b', {}, 'G1 preview (blue human, orange G1)'), R.g1Source, g1.canvas, R.noPreview);
   const frameCb = (_now, md) => { R.mediaTime = md.mediaTime; R.video.requestVideoFrameCallback(frameCb); };
   if (R.video.requestVideoFrameCallback) R.video.requestVideoFrameCallback(frameCb);
   return el('div', { class: 'panel' }, el('div', { class: 'players' }, el('div', {}, R.video), R.overBox, R.g1Box),
@@ -533,7 +539,8 @@ function buildPicoPlayer() {
   R.view = view;
   R.player = new ClockPlayer(duration());
   R.noPreview = el('div', { class: 'muted', style: 'margin-top:6px' });
-  return el('div', { class: 'panel' }, canvas, R.noPreview, buildTimeline(), buildControls(), KEYHELP);
+  R.g1Source = el('div', {});
+  return el('div', { class: 'panel' }, R.g1Source, canvas, R.noPreview, buildTimeline(), buildControls(), KEYHELP);
 }
 
 // ---- player actions
@@ -696,7 +703,7 @@ function syncOverlay(t) {
 
 async function loadPreview(tk) {
   const p = tk && tk.processing;
-  const key = p && p.state === 'done' && p.preview ? `${R.cid}:${tk.take_id}:${p.finished}` : '';
+  const key = p && p.state === 'done' && p.preview ? `${R.cid}:${tk.take_id}:${p.finished}:${(tk.g1clip || {}).state}` : '';
   if (key === R.previewKey) return;
   R.previewKey = key; R.preview = null; R.lastIdx = -1;
   R.view.setFrame({});
@@ -714,9 +721,22 @@ function drawPreview(t) {
   R.noPreview.textContent = !tk ? 'Select a take.' : j ? (p.stale ? 'Take edited since processing: process again.' : '')
     : p && BUSY.includes(p.state) ? 'Building the preview…'
     : p && p.preview_error ? `G1 preview failed: ${p.preview_error}` : 'Process to build the preview.';
+  if (R.g1Source) renderG1Source(j, tk);
   if (!j) return;
   const idx = Math.max(0, Math.min(j.human.length - 1, Math.round((t - j.from) * j.fps)));
   if (idx !== R.lastIdx) { R.lastIdx = idx; R.view.setFrame({ human: j.human[idx], g1: j.g1[idx] }); }
+}
+
+// Which G1 motion is drawn: the clip the policy gets, or the quick estimate made while processing.
+function renderG1Source(j, tk) {
+  const c = (tk && tk.g1clip) || {};
+  const why = c.error ? c.error.trim().split('\n').pop() : '';
+  const [text, cls] = !j ? ['', ''] : j.g1_source === 'clip'
+    ? [`Orange is the clip the policy gets.${(c.warnings || []).map(w => ` Warning: ${w}.`).join('')}`, (c.warnings || []).length ? 'dirty' : 'muted']
+    : ['queued', 'running'].includes(c.state) ? ['Quick estimate. Building the clip the policy gets…', 'v-redo']
+    : c.state === 'failed' ? [`Quick estimate only: building the clip failed: ${why}`, 'dirty']
+    : ['Quick estimate, NOT the clip the policy gets. Press Reprocess to build the clip.', 'v-redo'];
+  if (R.g1Source.textContent !== text) { R.g1Source.textContent = text; R.g1Source.className = cls; }
 }
 
 function renderReport(tk) {
@@ -753,7 +773,6 @@ function renderTakes() {
       el('td', {}, el('input', { value: t.label, size: 16, placeholder: 'what happens', onchange: e => patch(t.take_id, { label: e.target.value }) })),
       el('td', {}, sel([['', '—'], ...cats.map(c => [c, c])], t.category, 'category', v => v)),
       el('td', {}, sel([['', '—'], [1, '1'], [2, '2'], [3, '3']], t.difficulty ?? '', 'difficulty', v => (v === '' ? null : +v))),
-      el('td', {}, sel([['', '—'], ['yes', 'yes'], ['no', 'no']], t.flight == null ? '' : t.flight ? 'yes' : 'no', 'flight', v => (v === '' ? null : v === 'yes'))),
       el('td', { class: 'verdicts' }, ...VERDICTS.map(v => el('button', { class: `${v}${t.verdict === v ? ' on' : ''}`, onclick: () => patch(t.take_id, { verdict: v }) }, v))),
       el('td', {}, el('button', { disabled: busy, onclick: () => act(async () => { await api('POST', `/api/captures/${R.cid}/takes/${t.take_id}/process`); await refreshReview(); }) },
         t.processing && t.processing.state === 'done' ? 'Reprocess' : 'Process')),
@@ -782,22 +801,58 @@ document.addEventListener('keydown', e => {
 });
 
 // ------------------------------------------------------------------ Library
+let libTimer = null;
+
+// The G1 joint clips of a capture's approved takes (built in the background; every G1-clip controller gets them).
+function clipCell(c) {
+  const clips = c.clips;
+  if (!clips || !clips.length) return el('td', {});
+  const count = s => clips.filter(x => x.state === s).length;
+  const building = count('queued') + count('running');
+  const parts = [`${count('done')}/${clips.length} ready`];
+  if (building) parts.push(`${building} building`);
+  if (count('failed')) parts.push(`${count('failed')} failed`);
+  const notes = clips.flatMap(x => (x.error ? [`${x.take_id}: ${x.error.trim().split('\n').pop()}`] : (x.warnings || []).map(w => `${x.take_id}: ${w}`)));
+  const retry = count('none') + count('failed') > 0;
+  return el('td', {}, parts.join(', '),
+    retry && el('button', { onclick: () => act(async () => { await api('POST', `/api/captures/${c.capture_id}/clips`); loadLibrary(); }) },
+      count('failed') ? 'Retry' : 'Build'),
+    ...notes.map(n => el('div', { class: 'muted' }, n)));
+}
+
+async function deleteCapture(c) {
+  const takes = c.n_takes ? `${c.n_takes} take(s), ${c.n_keep} kept` : 'no takes';
+  const approved = c.approved_by ? '\nIt has APPROVED takes: they will disappear from Rollout.' : '';
+  if (!confirm(`Delete the whole recording ${c.capture_id}?\n${takes}.${approved}\n\nIt is moved to the .trash folder inside the data folder.`)) return;
+  await act(async () => {
+    await api('DELETE', `/api/captures/${c.capture_id}`);
+    if (R.cid === c.capture_id) Object.assign(R, { cid: null, meta: null, sel: null, built: null });
+    toast(`deleted ${c.capture_id}`, true);
+    loadLibrary();
+  });
+}
+
 async function loadLibrary() {
+  clearTimeout(libTimer);
   const caps = await act(() => api('GET', '/api/captures'));
   if (!caps) return;
   const root = $('#tab-library');
   root.replaceChildren(el('div', { class: 'panel' }, el('button', { onclick: loadLibrary }, 'Refresh'),
-    el('table', {}, el('thead', {}, el('tr', {}, ...['capture', 'kind', 'created', 'operator', 'state', 'takes', 'keep', 'approved', ''].map(h => el('th', {}, h)))),
+    el('table', {}, el('thead', {}, el('tr', {}, ...['capture', 'kind', 'created', 'operator', 'state', 'takes', 'keep', 'approved', 'G1 clip', ''].map(h => el('th', {}, h)))),
       el('tbody', {}, ...caps.map(c => el('tr', {},
         el('td', {}, el('a', { href: '#', onclick: e => { e.preventDefault(); openReview(c.capture_id); } }, c.capture_id)),
         el('td', {}, c.kind), el('td', {}, new Date(c.created * 1000).toLocaleString()), el('td', {}, c.operator), el('td', {}, c.state),
         el('td', {}, c.n_takes), el('td', {}, c.n_keep),
         el('td', {}, c.approved_by ? `${c.approved_takes.length} by ${c.approved_by}` : ''),
+        clipCell(c),
         el('td', {}, el('button', { disabled: !c.n_keep, onclick: () => act(async () => {
           const m = await api('POST', `/api/captures/${c.capture_id}/approve`, { operator: operator() });
           toast(`submitted ${m.approved_takes.length} take(s) of ${c.capture_id}`, true);
           loadLibrary();
-        }) }, 'Approve kept takes'))))))));
+        }) }, 'Approve kept takes'), ' ',
+          el('button', { class: 'danger', onclick: () => deleteCapture(c) }, 'Delete'))))))));
+  if (S.tab === 'library' && caps.some(c => (c.clips || []).some(x => x.state === 'queued' || x.state === 'running')))
+    libTimer = setTimeout(() => { if (S.tab === 'library') loadLibrary(); }, 3000);
 }
 
 // ------------------------------------------------------------------ start
@@ -816,11 +871,12 @@ function init() {
   setInterval(refreshPreflight, 1500);
   setInterval(() => {
     if (S.tab !== 'review' || !R.cid || !R.meta) return;
-    if (['normalizing', 'recording'].includes(R.meta.state) || R.takes.some(t => t.processing && BUSY.includes(t.processing.state))) refreshReview();
+    if (['normalizing', 'recording'].includes(R.meta.state) || R.takes.some(t => (t.processing && BUSY.includes(t.processing.state)) || (t.g1clip && ['queued', 'running'].includes(t.g1clip.state)))) refreshReview();
   }, 2000);
   const tick = () => { draw(); requestAnimationFrame(tick); };
   requestAnimationFrame(tick);
   connectPico();
+  roInit();
   showTab(store.get('g1.tab', 'preflight'));
 }
 init();

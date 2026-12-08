@@ -23,8 +23,9 @@ from pathlib import Path
 FPS = 30
 KINDS = ('pico', 'upload', 'webcam')
 VERDICTS = ('pending', 'keep', 'redo', 'discard')
-CATEGORIES = ('locomotion', 'upper-body', 'whole-body', 'dance', 'sport', 'jump', 'balance', 'gesture', 'other')
-TAKE_EDITABLE = {'in_s', 'out_s', 'label', 'verdict', 'category', 'difficulty', 'flight', 'note'}
+# by what the feet do: planted / on the spot but legs or hips working / travelling
+CATEGORIES = ('upper-body', 'whole-body', 'locomotion')
+TAKE_EDITABLE = {'in_s', 'out_s', 'label', 'verdict', 'category', 'difficulty', 'note'}
 _ID = re.compile(r'^[0-9]{8}-[0-9]{6}-[a-z]+-[0-9a-f]{4}$')
 _TID = re.compile(r'^t[0-9]{3,}$')
 
@@ -84,6 +85,16 @@ class Store:
             _write_json(self.path(cid) / 'capture.json', m)
             return m
 
+    def trash(self, cid: str) -> Path:
+        """Remove a capture from the station by moving its whole folder to <root>/.trash. Nothing is erased."""
+        with self._lock:
+            src = self.path(cid)
+            self.log(cid, 'capture_deleted')
+            dst = self.root / '.trash' / cid
+            dst.parent.mkdir(exist_ok=True)
+            src.rename(dst)
+            return dst
+
     def list(self) -> list[dict]:
         out = []
         for p in sorted(self.root.iterdir(), reverse=True):
@@ -114,9 +125,22 @@ class Store:
         return bool(m.get('source')) and sha256(self.path(cid) / m['source']['file']) == m['source']['sha256']
 
     def log(self, cid: str, event: str, **fields) -> None:
+        if 't' in fields:               # PICO events carry seconds into the session; 't' stays the clock time
+            fields['t_session'] = fields.pop('t')
         line = json.dumps({'t': time.time(), 'event': event, **fields})
         with self._lock, open(self.path(cid) / 'events.jsonl', 'a') as f:
             f.write(line + '\n')
+
+    def fail_interrupted(self, states: tuple, message: str) -> None:
+        """Mark takes whose processing is in one of `states` as failed, so they can be processed again."""
+        for p in sorted(self.root.iterdir()):
+            if not (p.is_dir() and _ID.match(p.name) and (p / 'takes.json').exists()):
+                continue
+            for t in self.takes(p.name):
+                job = t.get('processing') or {}
+                if job.get('state') in states:
+                    self.update_take(p.name, t['take_id'], processing={**job, 'state': 'failed', 'error': message})
+                    self.log(p.name, 'processing_interrupted', take_id=t['take_id'], was=job['state'])
 
     # ---------------------------------------------------------------- takes
     def takes(self, cid: str) -> list[dict]:
@@ -143,7 +167,7 @@ class Store:
                 take_id = f't{n:03d}'
             t = {'take_id': take_id, 'in_s': round(in_s, 4), 'out_s': round(out_s, 4), 'origin': origin,
                  'verdict': verdict if verdict in VERDICTS else 'pending', 'label': '', 'category': '',
-                 'difficulty': None, 'flight': None, 'note': '', 'created': time.time(), 'edited': None,
+                 'difficulty': None, 'note': '', 'created': time.time(), 'edited': None,
                  'processing': None, **extra}
             self._frames(t)
             takes.append(t)

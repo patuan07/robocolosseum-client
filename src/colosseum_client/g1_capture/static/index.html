@@ -12,12 +12,13 @@
   <div class="bar">
     <div class="brand"><div class="logo">G1</div><div><b>Capture Station</b><span id="campaign">campaign</span></div></div>
     <label>operator <input id="operator" size="12" placeholder="your name"></label>
-    <div class="modebar">CAPTURE ONLY – this station never moves the robot</div>
+    <div class="modebar">SIMULATOR ONLY – this station never moves the real robot</div>
     <nav id="tabs">
       <button data-tab="preflight">Preflight</button>
       <button data-tab="capture">Capture</button>
       <button data-tab="review">Review</button>
       <button data-tab="library">Library</button>
+      <button data-tab="rollout">Rollout</button>
     </nav>
   </div>
   <div class="sysline"><span id="versions" class="muted"></span></div>
@@ -27,13 +28,17 @@
   <div class="hero hero-capture"><div class="eyebrow">Step two · record</div><h1>Show the robot <em>how</em>.</h1><p>Perform the task once per take, then mark where each take starts and ends.</p></div>
   <div class="hero hero-review"><div class="eyebrow">Step three · review</div><h1>Keep the <em>good</em> ones.</h1><p>Watch each take next to its G1 preview and give it a verdict.</p></div>
   <div class="hero hero-library"><div class="eyebrow">Step four · library</div><h1>Everything <em>recorded</em>.</h1><p>All captures on this station and where each one stands.</p></div>
+  <div class="hero hero-rollout"><div class="eyebrow">Step five · rollout</div><h1>Which one moves <em>better</em>?</h1><p>Watch the motion, run Policy A then Policy B in the simulator, score both, then see who was who.</p></div>
   <section id="tab-preflight"></section>
   <section id="tab-capture"></section>
   <section id="tab-review"></section>
   <section id="tab-library"></section>
+  <section id="tab-rollout"><div id="ro-banners"></div><div id="ro-body"></div></section>
 </main>
+<button id="estop" hidden title="E-stop: motors to damping, the robot collapses">STOP<small>Esc</small></button>
 <div id="toasts"></div>
 <script src="/static/view3d.js"></script>
+<script src="/static/rollout.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

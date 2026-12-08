@@ -106,7 +106,7 @@ how many takes and who approved them. This only writes a file for lab staff; not
 | Controller | Does |
 | --- | --- |
 | hold A 1 s | start a take (3-2-1), or stop and save it |
-| hold B 1 s | discard the current take, or the last saved one |
+| hold B 1 s while recording | discard the current take (saved takes are not affected) |
 | hold X 1 s | read back the status |
 
 4. Press **End session**. Review and approve as above; takes can only be processed after the session ends.

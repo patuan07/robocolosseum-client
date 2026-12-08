@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 
+from .pico import ONE_THREAD
 from .store import FPS, Store
 
 log = logging.getLogger('g1_capture')
@@ -139,7 +140,7 @@ class VideoPreview:
             raise RuntimeError(f'missing: {", ".join(self.missing())}')
         joints, out = take_dir / 'joints.npz', take_dir / 'preview.json'
         env = {k: v for k, v in os.environ.items() if k != 'LD_LIBRARY_PATH'}
-        env['CUDA_VISIBLE_DEVICES'] = ''        # never touch the shared GPU for this
+        env.update(ONE_THREAD, CUDA_VISIBLE_DEVICES='')    # never touch the shared GPU for this
         for cmd in (['nice', '-n', '10', str(self.gemx_python), str(self.joints_script), str(hpe), '--out', str(joints)],
                     ['nice', '-n', '10', str(self.teleop_python), str(self.preview_script), str(joints),
                      '--clip-start', f'{clip_start:.4f}', '--from', f'{in_s:.4f}', '--to', f'{out_s:.4f}',
@@ -154,12 +155,14 @@ class GemxQueue:
     """One take at a time, in a background thread, so capture never waits on the GPU."""
 
     def __init__(self, store: Store, cmd_template: str = DEFAULT_GEMX_CMD, on_change=None,
-                 min_free_mb: int = GPU_MIN_FREE_MB, video_preview: VideoPreview | None = None):
+                 min_free_mb: int = GPU_MIN_FREE_MB, video_preview: VideoPreview | None = None, remote=None):
+        self.remote = remote            # gemx_remote.RemoteGemx: a worker runs GEM-X; None: this process does
         self.store, self.cmd_template, self.on_change = store, cmd_template, on_change or (lambda *_: None)
         self.min_free_mb = min_free_mb
         self.video_preview = video_preview
         self.q: queue.Queue = queue.Queue()
         self.current = None
+        self.on_done = lambda cid, tid: None
         threading.Thread(target=self._run, daemon=True).start()
 
     def submit(self, cid: str, tid: str) -> dict:
@@ -188,6 +191,28 @@ class GemxQueue:
             finally:
                 self.current = None
 
+    def _infer(self, cid, tid, clip: Path, out: Path, logf: Path, hpe: Path) -> None:
+        """GEM-X on this PC."""
+        while True:     # shared PC: start only when enough GPU memory is free, never evict anyone
+            free = gpu_free_mb()
+            if free is None or free >= self.min_free_mb:
+                break
+            self._set(cid, tid, state='waiting_gpu', gpu_free_mb=free, gpu_needed_mb=self.min_free_mb)
+            time.sleep(GPU_POLL_S)
+        self._set(cid, tid, state='running', gpu_free_mb=free)
+        cmd = 'nice -n 10 ' + self.cmd_template.format(clip=shlex.quote(str(clip)), out=shlex.quote(str(out)))
+        for attempt in (1, 2):      # a fresh process gets a clean GPU if the first ran out (as 1_gemx_poses.sh)
+            with open(logf, 'a') as lf:
+                lf.write(f'\n=== attempt {attempt}: {cmd}\n')
+                lf.flush()
+                subprocess.run(cmd, shell=True, stdout=lf, stderr=subprocess.STDOUT,
+                               env={k: v for k, v in os.environ.items() if k != 'LD_LIBRARY_PATH'})
+            if hpe.exists():
+                break
+        if not hpe.exists():
+            tail = logf.read_text()[-600:]
+            raise RuntimeError(f'GEM-X produced no hpe_results.pt. Log tail: {tail}')
+
     def _process(self, cid, tid):
         take = next(t for t in self.store.takes(cid) if t['take_id'] == tid)
         meta = self.store.meta(cid)
@@ -207,27 +232,14 @@ class GemxQueue:
                   take_frames=take['out_frame'] - take['in_frame'], in_s=take['in_s'], out_s=take['out_s'],
                   stale=False, error=None)
         cut(work, start, end, clip)
-        while True:     # shared PC: start only when enough GPU memory is free, never evict anyone
-            free = gpu_free_mb()
-            if free is None or free >= self.min_free_mb:
-                break
-            self._set(cid, tid, state='waiting_gpu', gpu_free_mb=free, gpu_needed_mb=self.min_free_mb)
-            time.sleep(GPU_POLL_S)
-        self._set(cid, tid, state='running', gpu_free_mb=free)
-        cmd = 'nice -n 10 ' + self.cmd_template.format(clip=shlex.quote(str(clip)), out=shlex.quote(str(out)))
         logf = d / 'gemx.log'
         hpe = out / 'clip' / 'hpe_results.pt'
-        for attempt in (1, 2):      # a fresh process gets a clean GPU if the first ran out (as 1_gemx_poses.sh)
-            with open(logf, 'a') as lf:
-                lf.write(f'\n=== attempt {attempt}: {cmd}\n')
-                lf.flush()
-                subprocess.run(cmd, shell=True, stdout=lf, stderr=subprocess.STDOUT,
-                               env={k: v for k, v in os.environ.items() if k != 'LD_LIBRARY_PATH'})
-            if hpe.exists():
-                break
-        if not hpe.exists():
-            tail = logf.read_text()[-600:]
-            raise RuntimeError(f'GEM-X produced no hpe_results.pt. Log tail: {tail}')
+        if self.remote:
+            self.remote.run(clip, out, logf, lambda state: self._set(cid, tid, state=state))
+            if not hpe.exists():
+                raise RuntimeError('the GEM-X worker returned no hpe_results.pt')
+        else:
+            self._infer(cid, tid, clip, out, logf, hpe)
         for p in list((out / 'clip').glob('*.mp4')):
             browser_playable(p)
         overlays = sorted(str(p.relative_to(d)) for p in (out / 'clip').glob('*.mp4'))
@@ -241,3 +253,4 @@ class GemxQueue:
                 extra['preview_error'] = str(e)[-500:]
         self._set(cid, tid, state='done', finished=time.time(), hpe=str(hpe.relative_to(d)), overlays=overlays, **extra)
         self.store.log(cid, 'gemx_done', take_id=tid, overlays=overlays)
+        self.on_done(cid, tid)
