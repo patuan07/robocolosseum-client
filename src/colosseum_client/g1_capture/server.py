@@ -629,7 +629,7 @@ def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python:
 
     if rollout is not None:
         add_rollout_routes(app, rollout, operator)
-    add_result_routes(app, store.root / 'rollouts')
+    add_result_routes(app, store.root / 'rollouts', operator)
 
     app.mount('/static', StaticFiles(directory=STATIC), name='static')
     return app

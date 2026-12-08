@@ -1,5 +1,5 @@
-// Evaluations and Leaderboard tabs: saved results only, read-only (see results.py). Loaded before app.js (uses its
-// helpers at run time).
+// Evaluations and Leaderboard tabs: saved results only; the scores can be corrected (see results.py). Loaded before
+// app.js (uses its helpers, and those of rollout.js, at run time).
 'use strict';
 
 const EV = { data: null, error: '', place: 'real', pick: 'all', query: '', sel: null };
@@ -83,7 +83,7 @@ function evList() {
     const shown = all.filter(evMatches);
     if (!shown.some(r => r.id === EV.sel)) EV.sel = shown.length ? shown[0].id : null;
     list.replaceChildren(...shown.map(r => el('button', { class: r.id === EV.sel ? 'on' : '', onclick: () => { EV.sel = r.id; draw(); } },
-      el('span', { class: 'ev-row' }, el('span', { class: 'muted' }, evWhen(r.saved_at)), evBadge(r.preference)),
+      el('span', { class: 'ev-row' }, el('span', { class: 'muted' }, evWhen(r.saved_at) + (r.edits.length ? ' · edited' : '')), evBadge(r.preference)),
       el('b', {}, r.take.label || r.take.take_id),
       el('span', { class: 'muted' }, `${r.sides.A.name} vs ${r.sides.B.name}`))));
     const r = shown.find(q => q.id === EV.sel);
@@ -128,6 +128,8 @@ function evDetail(r) {
   const play = videos.length ? el('div', { class: 'ev-toolbar' },
     el('button', { onclick: () => videos.forEach(v => { v.currentTime = 0; v.play().catch(() => {}); }) }, '▶ Play both'),
     el('button', { onclick: () => videos.forEach(v => v.pause()) }, '❚❚ Pause both')) : null;
+  const editor = el('div', {});
+  const openEditor = () => { if (!editor.firstChild) editor.append(evEditor(r, () => editor.replaceChildren())); editor.scrollIntoView({ behavior: 'smooth' }); };
   return [
     el('div', { class: 'panel' },
       el('div', { class: 'ev-row muted' }, el('span', {}, r.place === 'real' ? 'Real G1' : 'Simulator'), el('span', {}, evWhen(r.saved_at))),
@@ -142,7 +144,91 @@ function evDetail(r) {
       el('div', { class: 'eyebrow' }, 'Evaluator’s note'),
       el('div', { class: 'ev-text' }, r.reason || '–'),
       el('div', { class: 'ev-factors' }, ...Object.entries(r.factors).map(([k, v]) =>
-        el('div', {}, el('span', { class: 'muted' }, k), el('b', {}, EV_FACTOR[v] || String(v)))))),
+        el('div', {}, el('span', { class: 'muted' }, k), el('b', {}, EV_FACTOR[v] || String(v))))),
+      ...evHistory(r),
+      el('div', { class: 'ev-toolbar' }, el('button', { onclick: openEditor }, 'Edit scores'))),
     play,
-    el('div', { class: 'sides' }, ...sides)].filter(Boolean);
+    el('div', { class: 'sides' }, ...sides),
+    editor].filter(Boolean);
+}
+
+// ------------------------------------------------------------------ editing
+const EV_FIELD = { success: 'completed the motion', fell: 'fell', follow: 'followed', observations: 'observations',
+  preference: 'overall pick', reason: 'note' };
+
+function evWas(key, v) {
+  if (v === null || v === undefined || v === '') return 'empty';
+  if (typeof v === 'boolean') return v ? 'yes' : 'no';
+  return EV_FACTOR[v] && key !== 'preference' ? EV_FACTOR[v] : String(v);
+}
+
+function evHistory(r) {
+  if (!r.edits.length) return [];
+  const was = ([name, v]) => {
+    const [side, key] = name.includes('.') ? name.split('.') : ['', name];
+    return `${side ? `${side} ` : ''}${EV_FIELD[key] || key} was ${evWas(key, v)}`;
+  };
+  return [el('div', { class: 'eyebrow' }, 'Edited after saving (policy names were known)'),
+    ...r.edits.map(e => el('div', { class: 'ev-text' },
+      `${evWhen(e.at)} · ${e.by} · ${e.why}`, el('div', { class: 'muted' }, Object.entries(e.before).map(was).join('; '))))];
+}
+
+// A roChoice with the saved answer already on
+function evChoice(cls, options, value, onpick) {
+  const box = roChoice(cls, options, onpick);
+  const i = options.findIndex(o => o[0] === value);
+  if (i >= 0) box.children[i].click();
+  return box;
+}
+
+function evEditor(r, close) {
+  const side = {};
+  const cols = ['A', 'B'].map(x => {
+    const s = r.sides[x];
+    const u = side[x] = {
+      success: evChoice('seg two', [[true, 'Yes'], [false, 'No']], s.success),
+      fell: evChoice('seg two', [[false, 'Stayed up'], [true, 'It fell']], s.fell),
+      follow: el('input', { type: 'number', min: 0, max: 100, step: 1, class: 'num', value: s.follow ?? '' }),
+      obs: el('textarea', { rows: 3, value: s.observations || '' }),
+    };
+    return el('div', {}, el('span', { class: `chip ${x}` }, `Policy ${x}: ${s.name}`),
+      el('label', {}, 'What did it do?'), u.obs, el('label', {}, 'Did it complete the motion?'), u.success,
+      el('label', {}, 'Did it fall?'), u.fell, el('label', {}, 'How closely did it follow? (0–100)'), el('div', { class: 'score' }, u.follow));
+  });
+  const factors = {};
+  const rows = FACTOR_NAMES.map(([f, label]) => {
+    const none = f === 'safety' ? el('button', { class: 'quiet' }, 'Nothing to compare') : null;
+    const scale = factors[f] = evChoice('scale', SCALE, r.factors[f], () => { if (none) none.classList.remove('on'); });
+    if (none) {
+      none.addEventListener('click', () => {
+        scale.value = 'none';
+        [...scale.children].forEach(b => b.classList.remove('on'));
+        none.classList.add('on');
+      });
+      if (r.factors[f] === 'none') none.click();
+    }
+    return el('div', { class: 'factor' }, el('b', {}, label), scale, none);
+  });
+  const pref = evChoice('seg', [['A', 'Policy A', 'a'], ['tie', 'Tie', ''], ['B', 'Policy B', 'b']], r.preference);
+  const reason = el('textarea', { rows: 3, value: r.reason });
+  const why = el('input', { type: 'text', style: 'width: 100%', placeholder: 'For example: wrong button, or applied the completion rule' });
+  const save = el('button', { class: 'primary', onclick: async () => {
+    const body = { sides: {}, factors: {}, preference: pref.value, reason: reason.value, why: why.value };
+    for (const x of ['A', 'B']) {
+      const n = side[x].follow.value.trim();
+      body.sides[x] = { success: side[x].success.value, fell: side[x].fell.value, follow: n === '' ? null : Number(n), observations: side[x].obs.value };
+    }
+    for (const [f] of FACTOR_NAMES) body.factors[f] = factors[f].value;
+    save.disabled = true;
+    try {
+      await api('POST', `/api/results/${r.id}/edit`, body);
+      await evLoad('evaluations');
+    } catch (_) { save.disabled = false; }            // api() has said why; what was typed stays
+  } }, 'Save changes');
+  return el('div', { class: 'panel' }, el('h3', {}, 'Edit scores'),
+    el('p', { class: 'muted' }, 'You now know which policy is which, so this is no longer a blind score. The earlier values are kept.'),
+    el('div', { class: 'sides' }, ...cols), el('h3', {}, 'Compare'), ...rows,
+    el('h3', {}, 'Which was better overall?'), pref, el('label', {}, 'Why this preference?'), reason,
+    el('label', {}, 'Why are you changing it? (required)'), why,
+    el('div', { class: 'ev-toolbar' }, save, el('button', { onclick: close }, 'Cancel')));
 }

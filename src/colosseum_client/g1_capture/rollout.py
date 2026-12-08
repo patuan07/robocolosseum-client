@@ -28,6 +28,7 @@ from .checkpoints import fingerprint
 from .clips import CLIP, ClipRunner
 from .controllers import Cancelled, Controller, pause, render
 from .pico import SONIC
+from .results import FACTORS, checked_scores
 from .router_client import RouterLink
 from .store import DIFFICULTY_SCALE, Store, _write_json, difficulty
 
@@ -37,8 +38,6 @@ SIDES = ('A', 'B')
 INPUTS = {'clip': 'G1 joint clip', 'smpl': 'SMPL from video (SONIC)'}   # what the controllers are given
 RUNNING = ('running', 'frozen', 'ending')                 # a run is in progress
 MOVING = ('resetting', 'engaging', 'starting', 'releasing', *RUNNING)              # nothing else may be started now
-FACTORS = ('speed', 'smoothness', 'safety', 'precision')
-FACTOR_VALUES = ('A2', 'A1', 'tie', 'B1', 'B2')           # as in the RoboColosseum eval station
 HEARTBEAT_S = 3.0
 FILM_AFTER_S = 1.0                                        # the camera keeps filming this long after a run ends
 STALLED = 'The take is no longer being sent and FREEZE does not work. Use STOP when you want to end it.'
@@ -737,23 +736,8 @@ class Rollout:
             s = self._open()
             if not self.public()['session']['scorable']:
                 raise RuntimeError('run both sides first (and wait for the videos)')
-            sides = {}
-            for x in SIDES:
-                v = (body.get('sides') or {}).get(x) or {}
-                follow = v.get('follow')
-                if not isinstance(v.get('fell'), bool):
-                    raise ValueError(f'{x}: say whether it fell')
-                if not isinstance(v.get('success'), bool):
-                    raise ValueError(f'{x}: say whether it completed the motion')
-                if type(follow) is not int or not 0 <= follow <= 100:
-                    raise ValueError(f'{x}: how closely it followed must be a whole number from 0 to 100')
-                sides[x] = {'success': v['success'], 'fell': v['fell'], 'follow': follow, 'observations': str(v.get('observations') or '')[:4000]}
-            factors = body.get('factors') or {}
-            for f in FACTORS:
-                if factors.get(f) not in FACTOR_VALUES and not (f == 'safety' and factors.get(f) == 'none'):
-                    raise ValueError(f'choose an option for {f}')
-            if body.get('preference') not in ('A', 'tie', 'B'):
-                raise ValueError('choose a preference: A, tie or B')
+            scores = checked_scores(body)
+            sides = scores['sides']
             for x in SIDES:
                 sides[x].update({k: s['sides'][x][k] for k in ('outcome', 'attempts')}, video=f'{x.lower()}.mp4'
                                 if s['sides'][x]['video'] == 'ready' else None, controller=s['map'][x].key,
@@ -763,8 +747,8 @@ class Rollout:
             result = {'rollout_id': s['id'], 'take': s['take'], 'input': s['input'], 'operator': s['operator'],
                       'saved_at': time.time(), 'institution': self.institution, 'scene': self.scene,
                       'mock': self.mock, 'dry_run': s['dry_run'], 'simulator_only': self.robot != 'real', 'robot': self.robot, 'versions': self.store.versions,
-                      'sides': sides, 'factors': {f: factors[f] for f in FACTORS}, 'preference': body['preference'],
-                      'reason': str(body.get('reason') or '')[:4000], 'interventions': s['interventions']}
+                      'sides': sides, 'factors': scores['factors'], 'preference': scores['preference'],
+                      'reason': scores['reason'], 'interventions': s['interventions']}
             result['requested'] = s.get('requested')       # the copy of the motion in this folder
             if self.router:
                 result.update(assigned_by=s['assigned_by'], router_group=self._router_group(s['input']))

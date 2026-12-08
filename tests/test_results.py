@@ -95,3 +95,39 @@ def test_the_label_follows_the_take(tmp_path):
     assert json.loads(next(root.glob('*/result.json')).read_text())['take']['label'] == 'wave'
     (tmp_path / cid / 'takes.json').write_text(json.dumps([{**now, 'created': 1e12}]))    # the number, reused
     assert shown()['label'] == 'wave'
+
+
+def test_scores_can_be_edited_and_the_earlier_values_are_kept(tmp_path):
+    folder = save(tmp_path, 1, 'x', 'y', 'A')               # an old one: never asked about completion or factors
+    app = FastAPI()
+    app.add_exception_handler(KeyError, lambda _r, _e: JSONResponse({}, status_code=404))
+    app.add_exception_handler(ValueError, lambda _r, e: JSONResponse({'detail': str(e)}, status_code=400))
+    add_result_routes(app, tmp_path, 'tuan')
+    client = TestClient(app)
+    side = {'success': None, 'fell': False, 'follow': 80, 'observations': ''}
+    body = {'sides': {'A': dict(side), 'B': dict(side)}, 'factors': {}, 'preference': 'A', 'reason': '', 'why': 'rule'}
+    post = lambda **change: client.post(f'/api/results/{folder.name}/edit', json={**body, **change})
+    stored = lambda: json.loads((folder / 'result.json').read_text())
+    first = stored()
+
+    assert post().json()['detail'] == 'nothing was changed'
+    assert post(preference='B', why=' ').status_code == 400
+    assert post(preference='C').status_code == 400
+    assert post(factors={'speed': 'x'}).status_code == 400
+    assert post(sides={'A': {**side, 'fell': None}, 'B': side}).status_code == 400      # an answer cannot be removed
+    assert stored() == first
+
+    assert post(sides={'A': {**side, 'success': False}, 'B': side}, preference='B').status_code == 200
+    assert post(sides={'A': {**side, 'success': True}, 'B': side}, preference='B', why='again').status_code == 200
+    now = stored()
+    assert (now['sides']['A']['success'], now['preference']) == (True, 'B')
+    assert [e['before'] for e in now['edits']] == [{'A.success': None, 'preference': 'A'}, {'A.success': False}]
+    assert (now['edits'][0]['by'], now['edits'][0]['why']) == ('tuan', 'rule')
+    assert now['sides']['A']['controller'] == 'x' and now['saved_at'] == first['saved_at']
+    listed = client.get('/api/results').json()
+    assert len(listed['evaluations'][0]['edits']) == 2
+    assert listed['leaderboard']['real'][0]['controller'] == 'y'
+
+    open_one = tmp_path / '20260101-000002-abcd'
+    open_one.mkdir()
+    assert client.post(f'/api/results/{open_one.name}/edit', json=body).status_code == 404

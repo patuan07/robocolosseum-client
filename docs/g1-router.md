@@ -148,6 +148,7 @@ Tests: `tests/test_router.py`, `tests/test_gemx_remote.py` (fake GEM-X).
 - An evaluation that is never saved, or whose discard did not reach the router, also stays `open`.
 - The API never reveals an open assignment, but the router's data folder does. Do not open it while scoring.
 - Results made before `--router` was used are not sent.
+- Scores edited after the router received a result are not sent again.
 - The router keeps a second copy of the files, so it needs disk space.
 - No authentication or encryption; same PC only.
 

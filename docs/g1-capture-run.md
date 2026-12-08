@@ -188,8 +188,8 @@ and for SONIC and realmimic the `g1-deploy-dev` Docker image, TensorRT, the two 
 
 ## Evaluating on the real G1
 
-**The direct takeover from one policy to the next has run in the simulator only.** For its first runs on the robot keep
-the gantry rope on and the e-stop in hand. Not every controller has been on the robot yet.
+**The direct takeover from one policy to the next is new on the robot** (first used on 2026-12-09). Keep the gantry rope
+on and the e-stop in hand.
 
 **Nothing stops a robot that is falling.** This is deliberate: the evaluation has to show it. No tilt or joint-speed
 watchdog, no limit on what the policy asks for, no temperature trip, no limit on which clip may be run. A person stops
@@ -205,7 +205,7 @@ Do not start unless all of this is true:
 
 All eight clip controllers are offered. SONIC and realmimic run in `rm-sonic-safe/gear_sonic_deploy`; GRIT, HEFT,
 Teleopit, HoloMotion, TWIST2 and ProtoMotions run in `scripts/trackers/tracker_deploy.py` on this PC's CPU. Two are
-assigned blind, so a run may be a controller that has never been on the robot.
+assigned blind, so you do not know which one is about to run. All eight have saved runs on the robot.
 
 **1. Rehearse the take** (optional: it tells you what to expect and blocks nothing). In `sonic-workspace`:
 
@@ -303,13 +303,18 @@ The Leaderboard still counts by policy name, whatever the version.
 
 ## Evaluations and Leaderboard tabs
 
-Read-only views of the saved evaluations (`<data>/rollouts/<id>/result.json`). **Real G1** and **Simulator** results are
+Views of the saved evaluations (`<data>/rollouts/<id>/result.json`). **Real G1** and **Simulator** results are
 switched at the top and never mixed. Mock and dry runs are left out, and an evaluation appears only after its scores are
 submitted, so an open one stays blind.
 
 - **Evaluations**: every comparison, newest first, with search and a filter by pick. Selecting one shows both policies,
   the scores, notes and videos (**Play both**). Older results have no difficulty or completion answer.
   A take's label and instruction show as they are now in Review (`result.json` keeps what they were when saved).
+- **Edit scores** (at the top of a selected evaluation) corrects completion, fell, followed, observations, the
+  comparisons, the overall pick and the note. A reason is required. Which policies ran, the take and the videos cannot
+  be changed. `result.json` gets the new values plus `edits`: when, who (the station's `--operator`), why and the
+  replaced values. The policy names are known by then, so an edit is not a blind score. A router that already received
+  the result keeps the old version.
 - **Leaderboard**: wins, ties, losses and win % per policy, from the overall preference. A tie counts as half a win.
   There is no rating yet.
 

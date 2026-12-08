@@ -1,9 +1,11 @@
 # Operator guide: recording motions for the G1
 
-You record yourself doing a motion, cut out the good part, check it, and approve it. The station **never moves the
-robot**. Starting it is covered in [g1-capture-run.md](g1-capture-run.md).
+You record yourself doing a motion, cut out the good part, check it, and approve it. Recording and reviewing **never
+move the robot**; the Rollout tab can, if the station was started with `--real-robot`. Starting it is covered in
+[g1-capture-run.md](g1-capture-run.md).
 
-The four tabs are used left to right: **Preflight → Capture → Review → Library**.
+For recording, the tabs are used left to right: **Preflight → Capture → Review → Library**. Evaluating the controllers
+comes after: [see below](#evaluating-and-scoring).
 
 Screenshots use a sample clip with the face blurred. Your campaign, operator and file names will differ.
 
@@ -90,7 +92,29 @@ The G1 preview only shows joint angles. It does **not** show whether the robot c
 ![Library](images/g1-capture/4-library-approved.png)
 
 Press **Approve kept takes** on your capture. Every `keep` take must be processed. The *approved* column then shows
-how many takes and who approved them. This only writes a file for lab staff; nothing is sent to the robot.
+how many takes and who approved them. Approving also builds the G1 clip that the Rollout tab uses; nothing is sent to
+the robot.
+
+## Evaluating and scoring
+
+**Rollout** runs two controllers on one take, blind, as Policy A and Policy B, and you score both. **Evaluations**
+lists what was saved and **Leaderboard** counts wins. The buttons, and the rules for the real robot, are in
+[g1-capture-run.md](g1-capture-run.md#rollout-tab-blind-ab-of-controllers). Give the take an instruction and a
+difficulty before the first run.
+
+**Did it complete the motion?** A suggested rule, so that different runs are judged alike. Judge against the take's
+instruction, not against the other policy. A fall is not needed to fail.
+
+- **No:** an essential part is missing or clearly wrong. For example it should step forward about two steps and does
+  not, its feet should lift in turn and do not, it walks around when told to stand, it does not get most of the way
+  round a turn, or it drifts more than about a step.
+- **Yes:** every essential part is recognisably there, even if sloppy. Sloppiness goes into *followed 0-100* and the
+  A/B comparison.
+
+Write the essential parts into the instruction, e.g. "Wave one hand, then cross both arms, standing in place."
+
+**Made a mistake?** In **Evaluations**, select the evaluation and press **Edit scores**. A reason is required and the
+earlier values are kept. You already know which policy was which, so an edited score is not blind.
 
 ## PICO headset instead of video
 

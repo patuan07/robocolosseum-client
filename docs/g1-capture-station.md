@@ -2,9 +2,10 @@
 
 Data collection for evaluating humanoid whole-body controllers on a Unitree G1. It records demonstrations from a PICO
 headset (body tracking) or from video (uploaded file or webcam), lets the operator cut them into takes, processes
-the takes, and queues the kept ones for later robot playback by lab staff.
+the takes, and compares G1 controllers on the approved ones (blind A/B, in the simulator or on the real G1).
 
-**Capture only: this station never moves the robot.**
+**Capturing never moves the robot. Only the Rollout tab with `--real-robot` does**, after the checks in
+[g1-capture-run.md](g1-capture-run.md#evaluating-on-the-real-g1).
 
 ## Run
 
@@ -30,6 +31,10 @@ Needs the `gui` extra (FastAPI, uvicorn) and, for video, `ffmpeg` and `ffprobe` 
 | `--gemx-cmd` | GEM-X demo through `~/sonic/scripts/env.sh` | template with `{clip}` and `{out}` |
 | `--gpu-min-free-mb` | 7000 | GEM-X waits until this much GPU memory is free (the GPU is shared) |
 | `--no-voice` | off | no spoken cues on the laptop speaker |
+| `--institution`, `--scene` | empty | saved with every evaluation result |
+| `--real-robot`, `--robot-sim`, `--mock-rollout` | off | what the Rollout tab drives (at most one); none: simulator |
+| `--camera`, `--no-camera` | RealSense D405 | camera that films runs with `--real-robot` and `--robot-sim` |
+| `--router`, `--gemx-remote` | empty, off | see [g1-router.md](g1-router.md) |
 
 At startup the server records versions into every new capture: git commit and dirty flag of this client, of
 `~/sonic` and of `~/sonic/GEM-X`, and the sha256 of `scripts/rm_jump/pico_retarget.py`. A red `*` in the header means
@@ -54,6 +59,8 @@ uncommitted changes.
    A take can be at most 20 s: longer ones are saved but refused at Process (so they can't be approved) until
    trimmed or split.
 4. **Library.** *Approve kept takes* writes `approved.json`. Every kept take must be processed (and not edited since).
+5. **Rollout**, **Evaluations**, **Leaderboard.** Blind A/B of controllers, the saved results (scores can be edited) and
+   win counts. See [g1-capture-run.md](g1-capture-run.md).
 
 ### Review keys
 
@@ -96,6 +103,7 @@ Review tab replays `preview.json` in 3D with the joint-limit seconds per limb an
   work.mp4       video only, constant 30 fps
   takes/<take_id>/   derived only: clip.mp4, gemx/ (hpe_results.pt, overlays), gemx.log, preview.json
   approved.json  take ids queued for playback, with campaign and versions
+<data>/rollouts/<id>/       one evaluation: result.json (with `edits` if changed), run videos, a copy of the requested motion
 ```
 
 Capture states: `recording`, `normalizing`, `ready`, `rejected`, `failed`, `empty`.
@@ -103,7 +111,8 @@ Capture states: `recording`, `normalizing`, `ready`, `rejected`, `failed`, `empt
 ## HTTP API (for scripting)
 
 `/api/state`, `/api/preflight?kind=pico|video`, `/api/captures` (+ `/{cid}`, `/source?ext=`, `/live_markers`,
-`/takes`, `/takes/{tid}/process`, `/takes/{tid}/preview`, `/approve`), `/api/pico/{start,cmd,stop}`, `/media/{cid}/...`
+`/takes`, `/takes/{tid}/process`, `/takes/{tid}/preview`, `/approve`), `/api/pico/{start,cmd,stop}`, `/api/rollout/...`,
+`/api/results` (+ `/{rid}/edit`), `/media/{cid}/...`
 (`work.mp4` and `takes/**` only, with Range), WebSocket `/ws/pico` (latest-only frames at up to 30 Hz, events, stats).
 
 ## G1 preview for video takes
@@ -116,8 +125,8 @@ take is still `done` with its overlays and the page shows `preview_error`.
 
 ## Not built yet
 
-- No Router upload: "approve" only writes `approved.json` for lab staff. Nothing is sent anywhere.
-- No robot playback, no motion-quality scoring beyond the PICO joint-limit and tracking-gap report.
+- No upload to the RoboColosseum Router. `--router` copies results and files to a local stand-in only.
+- No rating on the Leaderboard, and no automatic motion-quality scoring: the person evaluating scores the runs.
 - No authentication (local only), no multi-operator locking, no editing of an approved capture's history.
 - PICO takes can only be processed after the session is ended; the headset has no haptics, cues are spoken on the laptop.
 - Uploads over 4 GB are refused; webcam recording is held in browser memory until Stop.
