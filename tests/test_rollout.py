@@ -9,6 +9,9 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from colosseum_client.g1_capture import media
+from colosseum_client.g1_capture.checkpoints import fingerprint
+from colosseum_client.g1_capture.controllers import real_controllers
+from colosseum_client.g1_capture.robot import robot_controllers
 from colosseum_client.g1_capture.controllers import Cancelled, MockController, SonicController, pause
 from colosseum_client.g1_capture.media import GemxQueue
 from colosseum_client.g1_capture.pico import PicoSession, Voice
@@ -16,7 +19,7 @@ from colosseum_client.g1_capture.rollout import Rollout, standing
 from colosseum_client.g1_capture.server import create_app
 from colosseum_client.g1_capture.store import Store
 
-TAKE = {'capture_id': '20260101-000000-upload-abcd', 'take_id': 't001', 'label': 'wave', 'seconds': 2.0, 'why': ''}
+TAKE = {'capture_id': '20260101-000000-upload-abcd', 'take_id': 't001', 'label': 'wave', 'seconds': 2.0, 'why': '', 'difficulty': 4, 'difficulty_scale': 10}
 
 
 class Fake(MockController):
@@ -270,7 +273,8 @@ def run_side(r, x):
     r.s['map'][x].forced = None
 
 
-SCORE = {'sides': {'A': {'fell': False, 'follow': 80, 'observations': 'ok'}, 'B': {'fell': True, 'follow': 10}},
+SCORE = {'sides': {'A': {'success': True, 'fell': False, 'follow': 80, 'observations': 'ok'},
+                   'B': {'success': False, 'fell': True, 'follow': 10}},
          'factors': {'speed': 'A2', 'smoothness': 'tie', 'safety': 'none', 'precision': 'B1'}, 'preference': 'A', 'reason': 'why'}
 
 
@@ -307,6 +311,59 @@ def test_blinding_until_saved(ro, tmp_path):
     assert doc['preference'] == 'A' and doc['sides']['B']['fell'] and doc['sides']['A']['controller_name'] == mapping['A']
     assert doc['sides']['A']['outcome'] == 'stopped' and any(i['action'] == 'stop' for i in doc['interventions'])
     assert doc['simulator_only'] and not doc['dry_run']
+    assert [doc['sides'][x]['success'] for x in 'AB'] == [True, False] and doc['take']['difficulty'] == 4
+
+
+def test_an_unrated_motion_cannot_be_evaluated(tmp_path, monkeypatch):
+    r = make(tmp_path, monkeypatch)
+    monkeypatch.setattr(Rollout, 'takes', lambda self, *a: [{**TAKE, 'difficulty': None}])
+    with pytest.raises(ValueError, match='difficulty'):
+        r.new(TAKE['capture_id'], TAKE['take_id'], 't')
+    assert not r.public()['session']
+    r.shutdown()
+
+
+def test_policy_files_instruction_and_place_are_saved_with_the_result(tmp_path, monkeypatch):
+    class Weighed(Fake):
+        def files(self):
+            return [tmp_path / f'{self.key}.onnx', tmp_path / 'absent']
+
+    r = make(tmp_path, monkeypatch, controllers=[Weighed(1), Weighed(2)])
+    r.institution, r.scene = 'Lab', 'open floor'
+    monkeypatch.setattr(Rollout, 'takes', lambda self, *a: [{**TAKE, 'instruction': 'Wave.'}])
+
+    def evaluate():
+        r.new(TAKE['capture_id'], TAKE['take_id'], 't')
+        for x in 'AB':
+            run_side(r, x)
+        assert 'onnx' not in json.dumps(r.public(), default=str)          # would name the policy
+        root = r.s['root']
+        r.score(SCORE)
+        doc = json.loads((root / 'result.json').read_text())
+        return doc, {s['controller']: s['checkpoint'] for s in doc['sides'].values()}
+
+    for c in r.controllers:
+        (tmp_path / f'{c.key}.onnx').write_bytes(b'old')
+    doc, before = evaluate()
+    assert (doc['institution'], doc['scene'], doc['take']['instruction']) == ('Lab', 'open floor', 'Wave.')
+    first, second = sorted(before)
+    assert sorted(v is None for v in before[first]['files'].values()) == [False, True]
+    (tmp_path / f'{first}.onnx').write_bytes(b'swapped')
+    _, after = evaluate()
+    assert after[first]['sha256'] != before[first]['sha256'] and after[second] == before[second]
+    r.shutdown()
+
+
+def test_each_policy_names_its_files(tmp_path):
+    root = tmp_path / 'sonic-workspace'
+    tracking = tmp_path / 'vidbench/downloads/trackers_20261207/heft/sim2real/config/g1/tracking.yaml'
+    tracking.parent.mkdir(parents=True)
+    tracking.write_text('policy_path: "ckpts/m/policy.onnx"\n')
+    for c in [*robot_controllers(sim=True), *real_controllers()]:
+        names = [p.name for p in c.files()]
+        assert any(n.endswith(('.onnx', '.yaml')) for n in names), c.key
+        assert c.key != 'heft' or 'policy.onnx' in names
+    assert fingerprint(Fake(1), root) is None
 
 
 def test_assignment_is_random(tmp_path, monkeypatch):
@@ -322,7 +379,7 @@ def test_assignment_is_random(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('path,value', [
-    (('sides', 'A', 'fell'), None), (('sides', 'A', 'follow'), 101), (('sides', 'B', 'follow'), 5.5), (('sides', 'B', 'follow'), True),
+    (('sides', 'A', 'success'), None), (('sides', 'B', 'success'), 1), (('sides', 'A', 'fell'), None), (('sides', 'A', 'follow'), 101), (('sides', 'B', 'follow'), 5.5), (('sides', 'B', 'follow'), True),
     (('factors', 'speed'), 'none'), (('factors', 'precision'), None), (('preference',), 'C')])
 def test_score_validation(ro, path, value):
     for x in 'AB':
@@ -457,4 +514,15 @@ def test_phase_comes_from_the_position_in_the_clip_not_the_clock(tmp_path):
     assert at(6.5) == {'phase': 'motion', 'motion_s': 2.0, 'starts_in_s': 0.0}
     assert at(9.1) == {'phase': 'motion', 'motion_s': 4.6, 'starts_in_s': 0.0}
     assert at(6.5, True) == {'phase': 'return', 'motion_s': 2.0, 'starts_in_s': 0.0}
+    ro.quit.set()
+
+
+def test_the_take_list_shows_the_label_as_it_is_now(tmp_path):
+    ro = Rollout(Store(tmp_path, versions={}), [Fake(1), Fake(2)])
+    old = {'take_id': 't001', 'in_s': 0.0, 'out_s': 2.0, 'label': 'wave'}
+    (tmp_path / 'approved.json').write_text(json.dumps({'takes': [old]}))
+    ro.store.list = lambda: [{'capture_id': 'c', 'kind': 'pico', 'approved_takes': ['t001']}]
+    ro.store.path = lambda cid: tmp_path
+    ro.store.takes = lambda cid: [dict(old, label='two punches')]       # renamed after approval
+    assert [t['label'] for t in ro.takes()] == ['two punches']
     ro.quit.set()

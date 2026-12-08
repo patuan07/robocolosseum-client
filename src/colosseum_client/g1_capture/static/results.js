@@ -1,0 +1,148 @@
+// Evaluations and Leaderboard tabs: saved results only, read-only (see results.py). Loaded before app.js (uses its
+// helpers at run time).
+'use strict';
+
+const EV = { data: null, error: '', place: 'real', pick: 'all', query: '', sel: null };
+const EV_PLACES = [['real', 'Real G1'], ['sim', 'Simulator']];
+const EV_PICKS = [['all', 'All'], ['A', 'Picked A'], ['B', 'Picked B'], ['tie', 'Ties']];
+const EV_FACTOR = { A2: 'A better', A1: 'A slightly better', tie: 'Tie', B1: 'B slightly better', B2: 'B better', none: 'Nothing to compare' };
+const EV_INPUT = { smpl: ' · SMPL input' };
+
+const evWhen = t => new Date(t * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+const evBadge = p => el('span', { class: `ev-badge ${p}` }, p === 'tie' ? 'Tie' : `Picked ${p}`);
+const evHere = () => EV.data.evaluations.filter(r => r.place === EV.place);
+
+async function evLoad(tab) {
+  try {
+    EV.data = await api('GET', '/api/results', undefined, true);
+    EV.error = '';
+  } catch (e) {
+    EV.data = null;
+    EV.error = `Could not load the results (${e.message}). If the station was started before these tabs were added, restart it.`;
+  }
+  evRender(tab);
+}
+
+function evRender(tab) {
+  const root = $(`#tab-${tab}`);
+  if (!EV.data) { root.replaceChildren(el('div', { class: 'panel' }, EV.error)); return; }
+  const places = el('div', { class: 'ev-toolbar' }, ...EV_PLACES.map(([key, label]) =>
+    el('button', { class: EV.place === key ? 'on' : '', onclick: () => { EV.place = key; EV.sel = null; evRender(tab); } },
+      `${label} (${EV.data.evaluations.filter(r => r.place === key).length})`)),
+    el('button', { class: 'ev-refresh', onclick: () => evLoad(tab) }, 'Refresh'));
+  root.replaceChildren(places, ...(tab === 'leaderboard' ? evBoard() : evList()));
+}
+
+// ------------------------------------------------------------------ leaderboard
+function evBoard() {
+  const rows = EV.data.leaderboard[EV.place];
+  if (!rows.length) return [el('div', { class: 'panel muted' }, 'No saved evaluations here yet.')];
+  const bar = r => el('div', { class: 'ev-wtl', title: `${r.wins} wins, ${r.ties} ties, ${r.losses} losses` },
+    ...[['w', r.wins], ['t', r.ties], ['l', r.losses]].map(([k, n]) => el('i', { class: k, style: `flex: ${n}` })));
+  return [el('div', { class: 'panel' },
+    el('table', { class: 'ev-board' },
+      el('thead', {}, el('tr', {}, ...['#', 'Policy', 'Win %', 'Record', 'W', 'T', 'L', 'Comparisons'].map(h => el('th', {}, h)))),
+      el('tbody', {}, ...rows.map((r, i) => el('tr', {},
+        el('td', { class: 'muted' }, String(i + 1)),
+        el('td', {}, el('b', {}, r.name), EV_INPUT[r.input] || ''),
+        el('td', { class: 'ev-pct' }, `${Math.round(r.win_pct)}%`),
+        el('td', {}, bar(r)),
+        el('td', {}, String(r.wins)), el('td', {}, String(r.ties)), el('td', {}, String(r.losses)),
+        el('td', {}, String(r.comparisons)))))),
+    el('p', { class: 'muted' }, 'From the overall preference of each saved evaluation. Win % counts a tie as half a win. ' +
+      'Sorted by win %, then by number of comparisons; this is not a rating, and a few comparisons say very little.'))];
+}
+
+// ------------------------------------------------------------------ evaluations
+function evMatches(r) {
+  if (EV.pick !== 'all' && r.preference !== EV.pick) return false;
+  const text = [r.take.label, r.take.instruction, r.sides.A.name, r.sides.B.name, r.operator, r.reason, r.id].join(' ').toLowerCase();
+  return text.includes(EV.query.trim().toLowerCase());
+}
+
+function evStats(all) {
+  const n = k => all.filter(r => r.preference === k).length;
+  const picked = n('A') + n('B');
+  const card = (label, value, sub) => el('div', { class: 'panel' }, el('div', { class: 'eyebrow' }, label),
+    el('div', { class: 'ev-big' }, value), el('div', { class: 'muted' }, sub));
+  return el('div', { class: 'ev-stats' },
+    card('Comparisons', String(all.length), 'saved, judged blind'),
+    card('Latest', evWhen(all[0].saved_at), all[0].take.label || all[0].take.take_id),
+    card('Picked a side', `${Math.round(100 * picked / all.length)}%`, `${n('A')} A · ${n('tie')} ties · ${n('B')} B`),
+    card('Takes', String(new Set(all.map(r => `${r.take.capture_id}/${r.take.take_id}`)).size),
+      `${new Set(all.flatMap(r => [r.sides.A.controller, r.sides.B.controller])).size} policies`));
+}
+
+function evList() {
+  const all = evHere();
+  if (!all.length) return [el('div', { class: 'panel muted' }, 'No saved evaluations here yet.')];
+  const list = el('div', { class: 'ev-list' });
+  const detail = el('div', { class: 'ev-detail' });
+  // only the list and the detail are redrawn, so the search box keeps the cursor while typing
+  const draw = () => {
+    const shown = all.filter(evMatches);
+    if (!shown.some(r => r.id === EV.sel)) EV.sel = shown.length ? shown[0].id : null;
+    list.replaceChildren(...shown.map(r => el('button', { class: r.id === EV.sel ? 'on' : '', onclick: () => { EV.sel = r.id; draw(); } },
+      el('span', { class: 'ev-row' }, el('span', { class: 'muted' }, evWhen(r.saved_at)), evBadge(r.preference)),
+      el('b', {}, r.take.label || r.take.take_id),
+      el('span', { class: 'muted' }, `${r.sides.A.name} vs ${r.sides.B.name}`))));
+    const r = shown.find(q => q.id === EV.sel);
+    // redrawing the same detail would restart its videos
+    if (!r) detail.replaceChildren(el('div', { class: 'panel muted' }, 'Nothing matches.'));
+    else if (detail.dataset.id !== r.id) detail.replaceChildren(...evDetail(r));
+    detail.dataset.id = r ? r.id : '';
+  };
+  const picks = EV_PICKS.map(([key, label]) => el('button', { class: EV.pick === key ? 'on' : '', onclick: e => {
+    EV.pick = key;
+    picks.forEach(b => b.classList.toggle('on', b === e.currentTarget));
+    draw();
+  } }, label));
+  const search = el('input', { type: 'search', value: EV.query, placeholder: 'Filter by instruction, policy, operator or note',
+    oninput: e => { EV.query = e.target.value; draw(); } });
+  draw();
+  return [evStats(all), el('div', { class: 'ev-toolbar' }, search, ...picks), el('div', { class: 'ev-split' }, list, detail)];
+}
+
+function evDetail(r) {
+  const videos = [];
+  const side = x => {
+    const s = r.sides[x];
+    let video;
+    if (s.video) {
+      video = el('video', { controls: true, muted: true, playsInline: true, preload: 'metadata', src: `/api/results/${r.id}/video/${x}` });
+      videos.push(video);
+    } else video = el('div', { class: 'placeholder' }, 'No video was recorded for this run.');
+    const follow = typeof s.follow === 'number' ? s.follow : null;
+    return el('div', { class: `panel ev-side ${x}${r.preference === x ? ' picked' : ''}` },
+      el('div', { class: 'ev-row' }, el('span', { class: `chip ${x}` }, `Policy ${x}`), r.preference === x ? evBadge(x) : null),
+      el('h3', {}, s.name),
+      el('div', { class: 'ev-bar' }, el('i', { style: `width: ${follow || 0}%` })),
+      el('div', { class: 'muted' }, [typeof s.success !== 'boolean' ? '' : s.success ? 'completed the motion' : 'did not complete the motion',
+        follow === null ? 'not scored' : `followed ${follow}/100`, s.fell ? 'it fell' : 'stayed up',
+        s.outcome, s.attempts > 1 ? `${s.attempts} attempts` : ''].filter(Boolean).join(' · ')),
+      video,
+      el('div', { class: 'eyebrow' }, 'Observations'),
+      el('div', { class: 'ev-text' }, s.observations || '–'));
+  };
+  const sides = [side('A'), side('B')];
+  const play = videos.length ? el('div', { class: 'ev-toolbar' },
+    el('button', { onclick: () => videos.forEach(v => { v.currentTime = 0; v.play().catch(() => {}); }) }, '▶ Play both'),
+    el('button', { onclick: () => videos.forEach(v => v.pause()) }, '❚❚ Pause both')) : null;
+  return [
+    el('div', { class: 'panel' },
+      el('div', { class: 'ev-row muted' }, el('span', {}, r.place === 'real' ? 'Real G1' : 'Simulator'), el('span', {}, evWhen(r.saved_at))),
+      el('h2', {}, `“${r.take.label || r.take.take_id}”`),
+      el('div', { class: 'muted' }, [`Evaluator ${r.operator || 'unknown'}`, r.take.seconds ? `${r.take.seconds} s motion` : '',
+        r.take.difficulty_scale === 10 && r.take.difficulty ? `difficulty ${r.take.difficulty}/10` : '',
+        r.id].filter(Boolean).join(' · ') + (EV_INPUT[r.input] || '')),
+      r.take.instruction ? el('div', {}, r.take.instruction) : '',
+      r.institution || r.scene ? el('div', { class: 'muted' }, [r.institution, r.scene].filter(Boolean).join(' · ')) : '',
+      el('div', { class: 'eyebrow' }, 'Overall pick'),
+      el('div', {}, evBadge(r.preference), ' ', r.preference === 'tie' ? '' : r.sides[r.preference].name),
+      el('div', { class: 'eyebrow' }, 'Evaluator’s note'),
+      el('div', { class: 'ev-text' }, r.reason || '–'),
+      el('div', { class: 'ev-factors' }, ...Object.entries(r.factors).map(([k, v]) =>
+        el('div', {}, el('span', { class: 'muted' }, k), el('b', {}, EV_FACTOR[v] || String(v)))))),
+    play,
+    el('div', { class: 'sides' }, ...sides)].filter(Boolean);
+}

@@ -31,12 +31,13 @@ class Paused(Exception):
 
 
 def evaluation_files(folder: Path, result: dict) -> list[tuple[str, Path]]:
-    """What belongs to a saved evaluation: its videos, the original recording and the take made from it.
+    """What belongs to a saved evaluation: its videos, the requested motion, the original recording and the take.
 
     Left out: logs, GEM-X's intermediate features, and the robot or simulator run folders in sonic-workspace."""
     capture = folder.parent.parent / result['take']['capture_id']        # <data>/rollouts/<id> -> <data>/<capture>
     take = capture / 'takes' / result['take']['take_id']
-    found = [('rollout', folder, p) for pattern in ('*.mp4', 'session.json') for p in folder.glob(pattern)]
+    found = [('rollout', folder, p) for pattern in ('*.mp4', 'session.json', 'requested.*')
+             for p in folder.glob(pattern)]
     found += [('capture', capture, p) for pattern in CAPTURE_FILES for p in capture.glob(pattern)]
     found += [('take', take, p) for p in take.rglob('*')
               if 'preprocess' not in p.parts and p.suffix not in ('.log', '.tmp', '.part')]

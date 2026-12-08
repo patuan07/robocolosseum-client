@@ -12,6 +12,9 @@ differs from the simulator controllers in what an operator has to do by hand:
 
 While a deploy is up ("holding") nothing here ends it on its own: not close(), not the end of an evaluation, not the
 station shutting down. Only release() and stop() do.
+
+Direct takeover: reset() while a controller holds the robot loads the next one beside it ("pending"; it sends nothing),
+and engage() hands the robot over. The robot stays standing, so there is no release between two runs.
 """
 from __future__ import annotations
 
@@ -21,13 +24,14 @@ import subprocess
 import time
 from pathlib import Path
 
+from .checkpoints import DEPLOY_FILES, tracker_files
 from .clips import CLIP
 from .controllers import Controller, pause
 from .pico import SONIC
 from .trackers import DEPLOY_PYTHON, STATUS, TRACKERS, HostController, TrackerHost, docker
 
 REAL_SCRIPT = SONIC / 'scripts/trackers/real_host.py'
-CONTAINER = 'g1-eval-deploy'                                  # the name real_host.py gives it
+CONTAINERS = '^/g1-eval-deploy(-2)?$'                         # the names real_host.py gives them
 ROBOTS = (('sonic', 'SONIC (G1 joint reference)'), ('realmimic', 'realmimic'), *TRACKERS)
 
 
@@ -52,10 +56,18 @@ def tracker_running() -> bool:
 
 class RobotHost(TrackerHost):
     holder: str | None = None                                 # key of the controller whose deploy may be up
+    pending: str | None = None                                # key of the one loaded beside it, to take over
 
     def __init__(self, sim: bool, python: Path = DEPLOY_PYTHON, script: Path = REAL_SCRIPT):
         super().__init__(python, script, args=('--sim',) if sim else ())
         self.sim = sim
+        self.controllers: list = []
+
+    def gone(self) -> None:
+        """Nothing is up any more."""
+        self.holder = self.pending = None
+        for c in self.controllers:
+            c.active = False
 
     def quit(self, grace: float = 60.0) -> None:
         """Close its input; never kill it. With a deploy up it keeps the robot standing until a person stops that."""
@@ -72,13 +84,15 @@ class RobotHost(TrackerHost):
 
 class RobotController(HostController):
     READY_S, ENGAGE_S, RELEASE_S, STOP_S = 220.0, 60.0, 90.0, 60.0
-    reset_pad_s = 45.0
+    # No padding, the operator's choice: a policy is ready as soon as it is, although the wait then hints which kind it is.
+    reset_pad_s = takeover_pad_s = 0.0
     run_dir: str | None = None                                # logs and joint recording of the last run
 
     def __init__(self, key: str, name: str, host: RobotHost, root: Path = SONIC):
         super().__init__(key, name, host, root)
         self.robot = 'sim' if host.sim else 'real'
         self.checked = 0.0
+        host.controllers.append(self)
 
     def available(self):
         missing = [str(p) for p in (self.host.python, self.host.script, self.root / 'scripts/g1_kill.sh')
@@ -91,22 +105,45 @@ class RobotController(HostController):
             return f'{self.name}: the robot link is down (no 192.168.123.x address on this PC)'
         return None
 
+    def files(self):
+        if self.key not in DEPLOY_FILES:                  # run by tracker_deploy.py
+            return tracker_files(self.key, self.root) + [self.root / 'scripts/trackers/tracker_deploy.py']
+        # as real_host.py chooses it
+        deploy = Path(os.environ.get('RM_SAFE_DEPLOY') or self.root.resolve().parent / 'rm-sonic-safe/gear_sonic_deploy')
+        return [deploy / p for p in DEPLOY_FILES[self.key]]
+
     def holding(self) -> bool:
         return self.host.holder == self.key
 
-    def _let_go(self) -> None:
-        if self.holding():
-            self.host.holder = None
-        self.active = False
+    def up(self) -> bool:
+        return self.key in (self.host.holder, self.host.pending)
+
+    def _drop_pending(self) -> None:
+        """Take down what is loaded beside the controller in control; that one is not touched."""
+        key, self.host.pending = self.host.pending, None
+        if key is None:
+            return
+        if self.host.alive():
+            with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+                self.host.call('unload', key=key)
+        for c in self.host.controllers:
+            if c.key == key and not c.holding():
+                c.active = False
 
     def _seen(self, reply: dict) -> dict:
         if reply.get('key') == self.key:
             self.run_dir = reply.get('run_dir') or self.run_dir
             if reply.get('clip_s') is not None:
                 self.pos = reply['clip_s'], reply['state'] in ('finishing', 'ending')
-        if reply['state'] in ('idle', 'failed', 'stopped') and not reply.get('deployed') and self.holding():
-            self._note(f'the deploy is gone ({reply["state"]}) {reply.get("error") or ""}')
-            self._let_go()
+        if not reply.get('deployed'):
+            if reply['state'] in ('idle', 'failed', 'stopped') and (self.host.holder or self.host.pending):
+                self._note(f'the deploy is gone ({reply["state"]}) {reply.get("error") or ""}')
+                self.host.gone()
+        elif reply['state'] == 'failed' and self.host.pending is not None:
+            # the one to take over did not make it; whoever the bridge names still has the robot
+            self._note(f'takeover failed: {reply.get("error") or ""}')
+            self._drop_pending()
+            self.host.holder = reply.get('holder') or self.host.holder
         return reply
 
     def _wait(self, cancel, busy: str, goal: str, seconds: float) -> None:
@@ -122,29 +159,42 @@ class RobotController(HostController):
                 raise RuntimeError(f'still {busy} after {seconds:.0f} s')
 
     def reset(self, cancel):
-        if self.host.holder is not None:
-            raise RuntimeError('a deploy is still up: release the robot first')
+        takeover = self.host.holder is not None
+        if takeover and not self.host.alive():
+            raise RuntimeError('the bridge to the held robot is gone: support the robot and use STOP')
         self.pos = self.run_dir = None
         self.host.start(self.log)
         self.host.wait_loaded(cancel)
         pause(cancel, 0)
-        self.host.holder, self.active = self.key, True        # from here STOP has something to stop
+        self.active = True                                    # from here STOP has something to stop
+        if takeover:
+            self.host.pending = self.key
+        else:
+            self.host.holder = self.key
         try:
-            self.host.call('reset', timeout=60, key=self.key, clip=str(self.take_dir / CLIP))
+            self.host.call('reset', timeout=60, key=self.key, clip=str(self.take_dir / CLIP),
+                           **({'takeover': True} if takeover else {}))
         except RuntimeError:
-            self._let_go()                                    # refused: nothing was started
+            if takeover:                                      # refused: nothing was started
+                self.host.pending = None
+                self.active = self.holding()
+            else:
+                self.host.gone()
             raise
         self._wait(cancel, 'loading', 'armed', self.READY_S)
-        self._note(f'armed, run folder {self.run_dir}')
+        self._note(f'armed{" beside the controller in control" if takeover else ""}, run folder {self.run_dir}')
 
     def engage(self, cancel):
         self.host.call('engage', timeout=30)
         self._wait(cancel, 'engaging', 'ready', self.ENGAGE_S)
+        self.host.holder, self.host.pending = self.key, None
+        for c in self.host.controllers:
+            c.active = c is self
 
     def release(self, cancel):
         self.host.call('release', timeout=60)
         self._wait(cancel, 'releasing', 'idle', self.RELEASE_S)
-        self._let_go()
+        self.host.gone()
 
     def start(self, cancel):
         pause(cancel, 0)
@@ -161,16 +211,21 @@ class RobotController(HostController):
             return 'stalled'
         return STATUS.get(reply['state'], 'dead') if reply['key'] == self.key else 'dead'
 
+    def session_start(self, log):
+        self.log = Path(log)
+        if self.host.holder is None or self.host.alive():      # a new bridge would know nothing of a held robot
+            self.host.start(self.log)
+
     def keepalive(self):
         """Notice a deploy that a watchdog or the kill switch ended while nothing was running."""
-        if time.monotonic() - self.checked < 1.0 or not self.holding() or not self.host.alive():
+        if time.monotonic() - self.checked < 1.0 or not self.up() or not self.host.alive():
             return
         self.checked = time.monotonic()
         with contextlib.suppress(OSError, RuntimeError, TimeoutError):
             self._seen(self.host.call('status', timeout=0.5))
 
     def stop(self):
-        if not self.holding():
+        if not self.up():
             self.active = False
             return True
         try:
@@ -180,17 +235,17 @@ class RobotController(HostController):
             gone = self._kill()
         self._note(f'STOP: deploy {"gone" if gone else "STILL RUNNING"}')
         if gone:
-            self._let_go()
+            self.host.gone()
         return gone
 
     def _kill(self) -> bool:
-        """The project's kill switch, run from here. True once the container and any tracker controller are gone."""
+        """The project's kill switch, run from here. True once any container and tracker controller is gone."""
         try:
             args = ['--iface', 'lo'] if self.robot == 'sim' else []
             r = subprocess.run(['bash', str(self.root / 'scripts/g1_kill.sh'), *args], capture_output=True, text=True,
                                timeout=40)
             self._note(r.stdout[-2000:] + r.stderr[-2000:])
-            left = docker('ps', '-q', '--filter', f'name=^/{CONTAINER}$')
+            left = docker('ps', '-q', '--filter', f'name={CONTAINERS}')
         except (OSError, subprocess.SubprocessError) as e:
             self._note(f'kill switch: {e}')
             return False
@@ -199,17 +254,29 @@ class RobotController(HostController):
     def video(self, out):
         return False                                          # saving must not touch the robot; joints are in run_dir
 
+    def station_closing(self):
+        """The bridge notices its input ending and goes on holding a held robot."""
+        self.host.quit()
+
     def session_end(self):
-        if self.holding():
-            self._note('the station is letting go of the bridge while the deploy is up: it keeps holding the robot')
-        self.loaded = self.active = False
+        """A held robot keeps its bridge: release, STOP and the next takeover go through it."""
+        self.loaded = False
+        if self.host.holder is not None:
+            if self.holding():
+                self._note('the evaluation is over and the robot is still held')
+            else:
+                self.active = False
+            return
+        self.active = False
         self.host.quit()
 
     def close(self):
-        """Never ends a deploy that is up (STOP stays possible)."""
+        """Never ends the deploy in control (STOP stays possible); only what is loaded beside it, or nothing."""
+        if self.host.pending == self.key:
+            self._drop_pending()
         if self.holding():
             return
-        if self.host.alive():
+        if self.host.holder is None and self.host.alive():
             with contextlib.suppress(OSError, RuntimeError, TimeoutError):
                 self.host.call('unload', key=self.key)
         self.active = False

@@ -53,7 +53,7 @@ def test_browsers_and_bad_ids_are_refused(api):
 def finish(r):
     for x in 'AB':
         run_side(r, x)
-    r.score({'sides': {x: {'fell': False, 'follow': 50} for x in 'AB'},
+    r.score({'sides': {x: {'success': True, 'fell': False, 'follow': 50} for x in 'AB'},
              'factors': {f: 'tie' for f in ('speed', 'smoothness', 'safety', 'precision')}, 'preference': 'tie'})
     return r.s['root']
 

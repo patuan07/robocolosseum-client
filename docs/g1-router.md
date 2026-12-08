@@ -77,7 +77,7 @@ router assigned it, or if the take differs.
 30 s. It sends all results first, then the files. It does not start while a controller is active or holding the robot,
 and a file upload in progress stops when one becomes busy. Only evaluations made with `--router` are sent.
 
-**Files sent:** the rollout videos and `session.json`; the recording (`source.*`), `capture.json`, `takes.json`,
+**Files sent:** the rollout videos, `session.json` and the copy of the requested motion (`requested.*`); the recording (`source.*`), `capture.json`, `takes.json`,
 `approved.json`, `events.jsonl`; the take folder. Not sent: logs, GEM-X intermediate features (`preprocess/`), and the
 robot or simulator run folders in sonic-workspace.
 

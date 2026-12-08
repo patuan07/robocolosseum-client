@@ -20,6 +20,7 @@ import threading
 import time
 from pathlib import Path
 
+from .checkpoints import DEPLOY_FILES, tracker_files
 from .clips import CLIP
 from .controllers import Controller, SonicController, pause, render
 from .media import gpu_free_mb
@@ -167,6 +168,9 @@ class HostController(Controller):
             return f'{self.name}: did not load: {self.host.errors[self.key]}'
         return None
 
+    def files(self):
+        return tracker_files(self.key, self.root)
+
     def session_start(self, log):
         self.log = Path(log)
         self.host.start(self.log)
@@ -284,6 +288,11 @@ class DeployController(HostController):
         if free is not None and free < SonicController.MIN_GPU_MB:
             return f'{self.name}: only {free} MB free on the GPU (needs {SonicController.MIN_GPU_MB})'
         return None
+
+    def files(self):
+        deploy = self.root / (_REPO_DEPLOY if self.key == 'sonic' else _RM_DEPLOY)
+        planner = [deploy / 'planner/target_vel/V2/planner_sonic.onnx'] if self.key == 'sonic' else []
+        return [deploy / p for p in DEPLOY_FILES[self.key]] + planner
 
     def session_end(self):
         self.loaded = self.active = False

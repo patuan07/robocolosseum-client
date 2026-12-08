@@ -14,6 +14,8 @@ Open <http://127.0.0.1:8780> in Chrome **on this PC**. Keep the terminal open; `
 
 - `--campaign` is a name stored with every recording, e.g. `pilot-1`.
 - `--operator` is who is recording. It can also be changed at the top of the page.
+- `--institution` (where this station is) and `--scene` (one sentence on the robot's surroundings) are saved with every
+  evaluation result. Set them when you start the station.
 - `--data` is where recordings go. Without it they go to `~/g1_captures`.
 
 ## PICO status and deleting recordings
@@ -107,7 +109,8 @@ web page, including another one on this PC, are refused.
 **For the person evaluating:**
 
 1. Open **5 Rollout**. A take is already selected (the one with the fewest saved evaluations). Watch its video and the
-   preview of the robot motion. **Use a different video** lists the others.
+   preview of the robot motion. **Use a different video** lists the others. If the motion has no difficulty yet, rate
+   it from 1 (very easy) to 10 (very hard) before you start; every result keeps a copy.
 2. Press **Start evaluation**. Two controllers are assigned to Policy A and Policy B at random, and Policy A gets
    ready by itself.
 3. The card shows where the run is: **Default pose → Start pose → Rolling policy → Done**. Press **▶ Start Policy A**, then confirm
@@ -118,8 +121,8 @@ web page, including another one on this PC, are refused.
    - **Rolling policy**: the motion itself. The seconds and the bar count only this part.
    - **Returning to default pose**: after the motion. The run video contains all three parts.
 4. **Done** says whether the run ended standing, and shows its video. Press **Next: get Policy B ready** and repeat.
-5. Press **Score both runs**: fell or not, 0–100 for following the motion, notes, four comparisons, which was better
-   and why. **Submit and reveal** names A and B.
+5. Press **Score both runs**: whether it completed the motion, fell or not, 0–100 for following the motion, notes, four
+   comparisons, which was better and why. **Submit and reveal** names A and B.
 
 **Run this policy again** repeats a side and replaces its recording. A completed or ended run finishes in the default
 pose; a stopped or failed one does not. In the SONIC and realmimic simulator the robot is damped when its simulator is
@@ -172,7 +175,8 @@ None of the controllers is told where it is on the floor, so a long freeze can d
   from the camera (below).
 
 Saved under `<data>/rollouts/<id>/`: `result.json` (scores, preference, reason, controllers, freeze/stop times),
-`a.mp4`, `b.mp4`, `a.npy`, `b.npy` (simulator qpos), and `session.json` and `server.log`, which **name the controllers**:
+`a.mp4`, `b.mp4`, `a.npy`, `b.npy` (simulator qpos), `requested.rawgs.npz` (a copy of the G1 clip the controllers were
+given; `requested.hpe.pt` for SMPL input), and `session.json` and `server.log`, which **name the controllers**:
 do not open them while scoring.
 
 To add a controller, subclass `Controller` in `g1_capture/controllers.py` and add it to `real_controllers()`.
@@ -184,8 +188,8 @@ and for SONIC and realmimic the `g1-deploy-dev` Docker image, TensorRT, the two 
 
 ## Evaluating on the real G1
 
-**Tested in the simulator only. Nothing on this path has run on the robot yet**: not SONIC on this deploy build, and
-none of the six Python trackers.
+**The direct takeover from one policy to the next has run in the simulator only.** For its first runs on the robot keep
+the gantry rope on and the e-stop in hand. Not every controller has been on the robot yet.
 
 **Nothing stops a robot that is falling.** This is deliberate: the evaluation has to show it. No tilt or joint-speed
 watchdog, no limit on what the policy asks for, no temperature trip, no limit on which clip may be run. A person stops
@@ -221,16 +225,42 @@ exist: it is built when the take is approved.
 .venv/bin/python -m colosseum_client.g1_capture.server --campaign pilot-1 --operator <name> --data <data> --real-robot
 ```
 
-**4. For each of Policy A and Policy B:**
+**4. First policy on a limp robot:**
 
 | Press | What the robot does | You |
 | --- | --- | --- |
 | **Get Policy ready**, tick the checklist | goes **limp**, then its joints move to the standing pose | hold clear, be ready for its weight |
 | **Give Policy control** | the policy takes the joints and stands | feet flat on the floor, rope just slack first. In the air it jerks violently |
 | **▶ Start Policy** | follows the motion, then stands again | watch; FREEZE or STOP when needed |
-| **Release robot** | joints damped, it **sags** | take its weight on the gantry first |
+**5. Every policy after that takes over from the one holding the robot. No release, no gantry:**
 
-Nothing else can be set up, scored or discarded until the robot is released.
+When a run completes or you end it, the other policy of the pair **loads by itself** (if it has not run yet). Nothing
+moves until you give it control. Meanwhile the finished run's video is on the same screen, and **Back to Policy A** puts
+the loaded one away so you can run A again or discard. A run ended by STOP or a failure loads nothing: the robot is
+limp.
+
+A policy on the robot is ready as soon as it has loaded: the wait is **not padded**. SONIC and realmimic load more slowly
+than the other six, so a long wait hints that one of those two is coming. Note it if a result depends on blinding.
+
+On the scoring screen, **Submit and load next** saves the scores, starts an evaluation of the suggested motion and
+loads its Policy A. The names you just scored are shown above it. It is offered while a policy holds the robot. Use
+**Submit and reveal** to pick another motion yourself. A motion with no difficulty rating is not started: rate it first.
+
+| Press | What the robot does | You |
+| --- | --- | --- |
+| nothing (Policy B), or **Get Policy ready**, then **Yes: set up** (a new evaluation) | stays standing, held by the policy in control, while the next one loads | check it is on its feet |
+| **Give Policy control** | the old policy is switched off and the new one takes the joints and stands | watch; no question box here |
+| **▶ Start Policy** | follows the motion, then stands again | watch; FREEZE or STOP when needed |
+
+This also works from one evaluation to the next: score, **Next evaluation**, **Start evaluation**, **Get Policy A
+ready**. The robot stays held while you score and choose.
+
+**Release robot** is in the right-hand column, under the camera, whenever a policy program is up. It damps the joints,
+so the robot **sags**: take its weight on the gantry first. Use it when the robot has fallen or cannot get up, and when
+you are finished. It is refused while the robot is moving (use STOP). While the next policy is still loading it works
+as STOP, and that run has to be set up again. **Discard evaluation** does not release the robot.
+
+Nothing checks that the robot is on its feet before a takeover: that is your answer to the question.
 
 - **STOP / Esc** kills the deploy and damps the joints. Damping is not a power cut.
 - **FREEZE** stands still with the arms held. A hidden or closed page freezes the run by itself.
@@ -238,8 +268,7 @@ Nothing else can be set up, scored or discarded until the robot is released.
   lost for 0.5 s, output that is not a number, a stalled or crashed process); the joints are then damped and the page
   says the robot is not being held.
 - **If the station closes or dies while a policy has the robot**, the deploy keeps running and holds it standing.
-  Support the robot, then `tmux -L g1eval send-keys -t eval:deploy o`, or `bash scripts/g1_kill.sh`, or the remote
-  e-stop. Look at what is running with `tmux -L g1eval attach`; remove what is left over with
+  Support the robot, then `bash scripts/g1_kill.sh` in `sonic-workspace`, or the remote e-stop. Look at what is running with `tmux -L g1eval attach`; remove what is left over with
   `tmux -L g1eval kill-server` **only once the deploy has ended**.
 - Joint states, deploy and kill-switch logs of each run
   are kept in `sonic-workspace/run/rollout_real/<time>_real_<controller>/` (the folder name says which controller: do
@@ -247,7 +276,8 @@ Nothing else can be set up, scored or discarded until the robot is released.
 
 **The camera** (RealSense D405, colour only, 640x480; `--real-robot` and `--robot-sim`)
 
-- The live view is on the right of the Rollout tab. Check the framing there before **Start evaluation**.
+- The live view stays in the right-hand column on every screen of the Rollout tab (on top in a narrow window). Check
+  the framing there before **Start evaluation**.
 - It films each run from the moment you confirm **Start Policy** until 1 s after the run ends, however it ends
   (completed, ended, STOP or controller failure). Saved as `a.mp4` and `b.mp4` in `<data>/rollouts/<id>/`, and shown
   after the run and on the score screen. **Run this policy again** replaces the video.
@@ -257,6 +287,31 @@ Nothing else can be set up, scored or discarded until the robot is released.
   station keeps the camera open while it runs.
 - `--camera /dev/videoN` picks another camera (it must offer 640x480 YUYV); `--no-camera` turns filming off.
 - The videos show the lab and whoever is in it. With `--router` they are uploaded to the router.
+
+## What a saved result records for later use
+
+Besides the scores, `rollouts/<id>/result.json` has:
+
+- `take.instruction`: the task sentence. Type it above **Start evaluation** or in the Takes table; it stays on the take.
+  It is not required.
+- `institution`, `scene`: from the flags of the same names; empty if not given.
+- `sides.A.checkpoint` and `sides.B.checkpoint`: the SHA-256 of each file of the policy (weights, configs, deploy binary
+  or tracker code) and one `sha256` over the set. The same name with another `sha256` is another version. A file that
+  could not be read is `null`. The list is in `checkpoints.py`; a policy that gets new files must be added there.
+
+The Leaderboard still counts by policy name, whatever the version.
+
+## Evaluations and Leaderboard tabs
+
+Read-only views of the saved evaluations (`<data>/rollouts/<id>/result.json`). **Real G1** and **Simulator** results are
+switched at the top and never mixed. Mock and dry runs are left out, and an evaluation appears only after its scores are
+submitted, so an open one stays blind.
+
+- **Evaluations**: every comparison, newest first, with search and a filter by pick. Selecting one shows both policies,
+  the scores, notes and videos (**Play both**). Older results have no difficulty or completion answer.
+  A take's label and instruction show as they are now in Review (`result.json` keeps what they were when saved).
+- **Leaderboard**: wins, ties, losses and win % per policy, from the overall preference. A tie counts as half a win.
+  There is no rating yet.
 
 ## If something is wrong
 

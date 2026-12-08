@@ -109,6 +109,7 @@ function showTab(name) {
   if (name === 'review') loadReview();
   if (name === 'library') loadLibrary();
   if (name === 'rollout') roShow();
+  if (name === 'evaluations' || name === 'leaderboard') evLoad(name);
   roStopButton();
 }
 
@@ -478,7 +479,7 @@ function buildReview(ready) {
   R.tbody = el('tbody');
   const takesPanel = el('div', { class: 'panel' }, el('h3', {}, 'Takes'),
     el('div', { style: 'overflow-x:auto' }, el('table', {},
-      el('thead', {}, el('tr', {}, ...['', 'take', 'in', 'out', 'len', 'label', 'category', 'diff', 'verdict', '', 'processing', '']
+      el('thead', {}, el('tr', {}, ...['', 'take', 'in', 'out', 'len', 'label', 'instruction', 'category', 'diff', 'verdict', '', 'processing', '']
         .map(h => el('th', {}, h)))), R.tbody)));
   R.report = el('div', { class: 'panel', style: 'display:none' });
   R.takesSig = '';
@@ -771,8 +772,9 @@ function renderTakes() {
       el('td', { class: 'time' }, fmtTime(t.in_s)), el('td', { class: 'time' }, fmtTime(t.out_s)),
       el('td', { class: 'time' }, `${(t.out_s - t.in_s).toFixed(2)}s`),
       el('td', {}, el('input', { value: t.label, size: 16, placeholder: 'what happens', onchange: e => patch(t.take_id, { label: e.target.value }) })),
+      el('td', {}, el('input', { value: t.instruction || '', size: 24, placeholder: 'what the robot is asked to do', onchange: e => patch(t.take_id, { instruction: e.target.value }) })),
       el('td', {}, sel([['', '—'], ...cats.map(c => [c, c])], t.category, 'category', v => v)),
-      el('td', {}, sel([['', '—'], [1, '1'], [2, '2'], [3, '3']], t.difficulty ?? '', 'difficulty', v => (v === '' ? null : +v))),
+      el('td', {}, sel([['', '—'], ...DIFFICULTIES], t.difficulty_scale === 10 ? t.difficulty ?? '' : '', 'difficulty', v => (v === '' ? null : +v))),
       el('td', { class: 'verdicts' }, ...VERDICTS.map(v => el('button', { class: `${v}${t.verdict === v ? ' on' : ''}`, onclick: () => patch(t.take_id, { verdict: v }) }, v))),
       el('td', {}, el('button', { disabled: busy, onclick: () => act(async () => { await api('POST', `/api/captures/${R.cid}/takes/${t.take_id}/process`); await refreshReview(); }) },
         t.processing && t.processing.state === 'done' ? 'Reprocess' : 'Process')),

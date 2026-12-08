@@ -266,11 +266,12 @@ def test_upload_errors(station, video_hd):
 def test_take_crud_and_validation(station, video_hd):
     cid = ready_capture(station, video_hd)
     base = f'/api/captures/{cid}/takes'
-    t = station.post(base, json={'in_s': 0.5, 'out_s': 2.0, 'label': 'wave', 'category': 'upper-body', 'difficulty': 2}).json()
+    t = station.post(base, json={'in_s': 0.5, 'out_s': 2.0, 'label': 'wave', 'category': 'upper-body', 'difficulty': 7}).json()
     assert t['origin'] == 'manual' and t['label'] == 'wave' and t['in_frame'] == 15 and t['verdict'] == 'pending'
     tid = t['take_id']
+    assert (t['difficulty'], t['difficulty_scale']) == (7, 10)
     assert station.patch(f'{base}/{tid}', json={'verdict': 'keep', 'out_s': 2.5}).json()['verdict'] == 'keep'
-    for bad in ({'verdict': 'great'}, {'category': 'bogus'}, {'difficulty': 5}, {'flight': True}, {'in_s': 3.0}, {'out_s': 99},
+    for bad in ({'verdict': 'great'}, {'category': 'bogus'}, {'difficulty': 11}, {'difficulty': 0}, {'difficulty': True}, {'difficulty_scale': 10}, {'flight': True}, {'in_s': 3.0}, {'out_s': 99},
                 {'processing': {'state': 'done'}}, {'label': 3}):
         assert station.patch(f'{base}/{tid}', json=bad).status_code == 400, bad
     assert station.post(base, json={'in_s': 2, 'out_s': 1}).status_code == 400

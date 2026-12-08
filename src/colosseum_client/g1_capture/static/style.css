@@ -42,7 +42,8 @@ nav button.on::before { background: var(--accent); color: #fff; }
 main { max-width: 1320px; margin: 0 auto; padding: 26px 20px 70px; }
 .hero { display: none; margin-bottom: 22px; }
 main:has(#tab-preflight.on) .hero-preflight, main:has(#tab-capture.on) .hero-capture,
-main:has(#tab-review.on) .hero-review, main:has(#tab-library.on) .hero-library, main:has(#tab-rollout.on) .hero-rollout { display: block; }
+main:has(#tab-review.on) .hero-review, main:has(#tab-library.on) .hero-library, main:has(#tab-rollout.on) .hero-rollout,
+main:has(#tab-evaluations.on) .hero-evaluations, main:has(#tab-leaderboard.on) .hero-leaderboard { display: block; }
 .eyebrow { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em; color: var(--accent); }
 h1 { font: 500 40px/1.1 var(--serif); margin: 6px 0 8px; letter-spacing: -.01em; }
 h1 em { color: var(--accent); }
@@ -195,6 +196,7 @@ main:has(#ro-body .timeline3) .hero-rollout { display: none; }       /* the eval
 .status.saved { --tone: var(--ok); } .status.rec { --tone: var(--bad); } .status.count { --tone: var(--warn); } .status.frozen { --tone: var(--human); }
 .status:is(.saved, .rec, .count, .frozen) { background: color-mix(in srgb, var(--tone) 10%, transparent); border-color: color-mix(in srgb, var(--tone) 35%, transparent); }
 #ro-body .panel.side > video { margin: 20px 0 0; max-height: min(360px, 38vh); }
+#ro-body .panel.side.waiting > video { margin-top: 6px; max-height: min(240px, 26vh); }
 .status { padding-block: 18px; }
 .actions { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; justify-content: center; margin-top: 28px; }
 .actions button { min-height: 52px; }
@@ -219,7 +221,63 @@ main:has(#ro-body .timeline3) .hero-rollout { display: none; }       /* the eval
 .camera .cardhead { margin-bottom: 8px; }
 .camera .notice, .modal .notice { margin: 0; }
 .recbadge { color: var(--bad); font-weight: 800; }
-/* with a camera, the two previews sit side by side so that the camera is on screen under them during a run */
-#ro-body .refs:has(+ .camera) .players { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 8px; }
-#ro-body .refs:has(+ .camera) video { height: 170px; }
-#ro-body .refs:has(+ .camera) .eyebrow { font-size: 10px; min-height: 2.6em; }
+/* the dock: camera and Release button beside every step of the Rollout tab, staying put while the page scrolls */
+#ro-dock { display: none; }
+#ro-wrap.docked { display: grid; grid-template-columns: minmax(0, 1fr) clamp(300px, 32vw, 520px); gap: 16px; align-items: start; }
+#ro-wrap.docked #ro-dock { display: block; position: sticky; z-index: 4; max-height: calc(100vh - 100px); overflow-y: auto; }
+#ro-wrap.docked #ro-body { min-width: 0; }
+main:has(#tab-rollout.on #ro-wrap.docked) { max-width: 1800px; }
+@media (max-width: 1500px) { #ro-wrap.docked #ro-body .grid2 { grid-template-columns: 1fr; } }
+#ro-dock .panel { padding: 14px; margin-bottom: 10px; }
+.panel.held { border: 2px solid var(--warn); font-weight: 600; }
+.panel.held button.release { margin: 6px 0 4px; padding: 8px; }
+#ro-dock .camfeed { max-height: max(180px, calc(100vh - 460px)); object-fit: contain; }   /* leave room for Release */
+.panel.held .muted { font-weight: 400; font-size: 13px; }
+@media (max-width: 900px) {
+  #ro-wrap.docked { display: flex; flex-direction: column; align-items: stretch; }
+  #ro-wrap.docked #ro-dock { order: -1; position: static; max-height: none; }
+}
+
+/* Evaluations and Leaderboard tabs: not steps of the workflow, so no number in the tab bar */
+nav button.plain { counter-increment: none; }
+nav button.plain::before { display: none; }
+.ev-toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+.ev-toolbar button.on { background: var(--accent); color: #fff; border-color: transparent; font-weight: 600; }
+.ev-toolbar input { flex: 1; min-width: 220px; }
+.ev-refresh { margin-left: auto; }
+.ev-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
+.ev-big { font: 600 28px/1.3 var(--serif); margin: 6px 0; }
+.ev-split { display: grid; grid-template-columns: minmax(0, 320px) minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 900px) { .ev-split { grid-template-columns: 1fr; } }
+.ev-list { display: flex; flex-direction: column; gap: 8px; max-height: 80vh; overflow: auto; padding: 2px; }
+.ev-list button { display: flex; flex-direction: column; gap: 4px; flex: none; text-align: left; background: var(--panel); font-size: 14px; }
+.ev-list button.on { border-color: var(--accent); background: var(--acc2); }
+.ev-list button:hover:not(:disabled) { transform: none; }
+.ev-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.ev-badge { display: inline-block; padding: 1px 10px; border-radius: 30px; font-size: 12px; font-weight: 700; color: #fff; background: var(--pending); white-space: nowrap; }
+.ev-badge.A { background: var(--A); } .ev-badge.B { background: var(--B); }
+.ev-detail { min-width: 0; }
+.ev-detail h2 { font: 600 26px var(--serif); margin: 8px 0; }
+.ev-detail .eyebrow { margin: 16px 0 4px; }
+.ev-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.ev-factors { display: flex; flex-wrap: wrap; gap: 24px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.ev-factors span { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
+.ev-side { border-top: 4px solid var(--line); }
+.ev-side.picked.A { border-color: var(--A); } .ev-side.picked.B { border-color: var(--B); }
+.ev-side h3 { margin: 10px 0 8px; }
+.ev-side video, .ev-side .placeholder { display: block; margin-top: 14px; }
+.ev-bar { height: 6px; border-radius: 6px; background: var(--line); overflow: hidden; margin-bottom: 6px; }
+.ev-bar i { display: block; height: 100%; background: var(--accent); }
+.ev-board td { padding-block: 13px; }
+.ev-pct { font: 600 20px var(--serif); }
+.ev-wtl { display: flex; width: 140px; height: 7px; border-radius: 6px; overflow: hidden; background: var(--line); }
+.ev-wtl i.w { background: var(--ok); } .ev-wtl i.t { background: var(--pending); } .ev-wtl i.l { background: var(--bad); }
+/* seven tabs: below this width the tab bar drops its step numbers, so the header stays on one row */
+@media (max-width: 1600px) {
+  header .bar { gap: 8px; }
+  header input { width: 11ch; }
+  .modebar { padding: 4px 10px; letter-spacing: 0; }
+  nav { gap: 2px; }
+  nav button { padding: 7px 8px; font-size: 14px; }
+  nav button::before { display: none; }
+}

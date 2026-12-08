@@ -34,9 +34,10 @@ from .media import (DEFAULT_GEMX_CMD, GPU_MIN_FREE_MB, GemxQueue, VideoPreview, 
 from .pico import (DEFAULT_GEMX_PYTHON, DEFAULT_PREVIEW, DEFAULT_PYTHON, DEFAULT_VIDEO_PREVIEW, DEFAULT_WORKER, ONE_THREAD,
                    SONIC, PicoSession, Voice)
 from .robot import robot_controllers
+from .results import add_result_routes
 from .rollout import Rollout
 from .router_client import RouterLink
-from .store import CATEGORIES, TAKE_EDITABLE, Store
+from .store import CATEGORIES, DIFFICULTY_SCALE, TAKE_EDITABLE, Store, difficulty
 
 log = logging.getLogger('g1_capture')
 STATIC = Path(__file__).resolve().parent / 'static'
@@ -179,7 +180,7 @@ def add_rollout_routes(app: FastAPI, ro: Rollout, operator: str) -> None:
     def command(fn):
         return lambda: fn()
 
-    for name in ('confirm', 'start', 'freeze', 'resume', 'end', 'release', 'discard'):
+    for name in ('confirm', 'start', 'freeze', 'resume', 'end', 'release', 'unload', 'discard'):
         app.post(f'/api/rollout/{name}', name=f'rollout_{name}')(command(getattr(ro, name)))
 
     @app.post('/api/rollout/score')
@@ -236,9 +237,10 @@ def _take_fields(body: dict, meta: dict) -> dict:
     bad = set(body) - TAKE_EDITABLE
     if bad:
         raise ValueError(f'not editable: {sorted(bad)}')
-    if body.get('difficulty') not in (None, 1, 2, 3):
-        raise ValueError('difficulty must be 1, 2, 3 or null')
-    for k in ('label', 'note'):
+    d = body.get('difficulty')
+    if d is not None and (type(d) is not int or not 1 <= d <= 10):
+        raise ValueError('difficulty must be a whole number from 1 to 10, or null')
+    for k in ('label', 'note', 'instruction'):
         if k in body and not isinstance(body[k], str):
             raise ValueError(f'{k} must be text')
     dur = _duration(meta)
@@ -248,6 +250,8 @@ def _take_fields(body: dict, meta: dict) -> dict:
                 raise ValueError(f'{k} must be a number of seconds')
             if dur and body[k] > dur + 0.05:
                 raise ValueError(f'{k}={body[k]} is beyond the {dur} s recording')
+    if 'difficulty' in body:                   # marks a rating out of 10: older takes were rated out of 3
+        body = {**body, 'difficulty_scale': None if d is None else DIFFICULTY_SCALE}
     return body
 
 
@@ -568,8 +572,8 @@ def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python:
         now = time.time()
         doc = {'capture_id': cid, 'campaign': store.campaign, 'versions': store.versions, 'approved_by': by,
                'approved_at': now, 'take_ids': [t['take_id'] for t in kept],
-               'takes': [{k: t[k] for k in ('take_id', 'in_s', 'out_s', 'label', 'category', 'difficulty')}
-                         for t in kept]}
+               'takes': [{**{k: t[k] for k in ('take_id', 'in_s', 'out_s', 'label', 'category')},
+                          'difficulty': difficulty(t), 'instruction': t.get('instruction', '')} for t in kept]}
         (store.path(cid) / 'approved.json').write_text(json.dumps(doc, indent=1))
         store.log(cid, 'approved', approved_by=by, take_ids=doc['take_ids'])
         meta = store.update_meta(cid, approved_by=by, approved_at=now, approved_takes=doc['take_ids'])
@@ -625,6 +629,7 @@ def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python:
 
     if rollout is not None:
         add_rollout_routes(app, rollout, operator)
+    add_result_routes(app, store.root / 'rollouts')
 
     app.mount('/static', StaticFiles(directory=STATIC), name='static')
     return app
@@ -636,6 +641,8 @@ def main() -> None:
     p.add_argument('--port', type=int, default=8780)
     p.add_argument('--campaign', default='dev')
     p.add_argument('--operator', default='')
+    p.add_argument('--institution', default='', help='where this station is; saved with every result')
+    p.add_argument('--scene', default='', help='one sentence on the robot\'s surroundings; saved with every result')
     p.add_argument('--teleop-python', type=Path, default=DEFAULT_PYTHON,
                    help='python of the teleop venv; runs the PICO worker and the preview script')
     p.add_argument('--pico-worker', type=Path, default=DEFAULT_WORKER)
@@ -674,7 +681,7 @@ def main() -> None:
                    robot_controllers(sim=a.robot_sim) if a.real_robot or a.robot_sim else real_controllers())
     camera = Camera(a.camera) if (a.real_robot or a.robot_sim) and not a.no_camera else None
     rollout = Rollout(store, controllers, clips=clips, router=RouterLink(a.router) if a.router else None,
-                      camera=camera)
+                      camera=camera, institution=a.institution.strip(), scene=a.scene.strip())
     app = create_app(store, pico, gemx, a.teleop_python, a.pico_preview, operator=a.operator, rollout=rollout,
                      clips=clips)
     print(f'G1 capture station: open http://127.0.0.1:{a.port}  (campaign {a.campaign}, data {store.root})')

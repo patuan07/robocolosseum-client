@@ -2,7 +2,8 @@
 
 One session at a time. Each side: idle -> resetting -> check -> ready -> starting -> running <-> frozen -> ending -> done.
 With `robot` controllers a side goes: resetting -> check -(confirm)-> engaging -> ready -> ... -> done, and the deploy
-stays up (the session is "held") until release() or STOP; nothing else can be started, scored or discarded before that.
+stays up (the robot is "held") until release() or STOP. Meanwhile the next side, or the next evaluation, can be set up:
+its controller takes over from the one holding the robot (robot.py). Scoring and discarding leave the robot held.
 STOP works in every state. When both sides are done the operator scores them; only saving reveals the controllers.
 
 Blinding: public() is the only thing the page ever gets. It carries no controller names, adapter errors or log lines
@@ -10,6 +11,7 @@ until the result is saved. The mapping lives in <data>/rollouts/<id>/session.jso
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import random
@@ -22,11 +24,12 @@ from pathlib import Path
 import numpy as np
 
 from .camera import Camera, Recording
+from .checkpoints import fingerprint
 from .clips import CLIP, ClipRunner
 from .controllers import Cancelled, Controller, pause, render
 from .pico import SONIC
 from .router_client import RouterLink
-from .store import Store, _write_json
+from .store import DIFFICULTY_SCALE, Store, _write_json, difficulty
 
 log = logging.getLogger('g1_capture')
 
@@ -54,12 +57,16 @@ def standing(recording: Path) -> bool | None:
 
 def new_side() -> dict:
     return {'state': 'idle', 'standing': None, 'outcome': None, 'video': None, 'attempts': 0, 'note': '', 't_start': None, 't_stop': None,
-            'clip_s': None, 'returning': False}
+            'clip_s': None, 'returning': False,
+            'takeover': False,                    # the last reset took the robot over from a controller holding it
+            'autoload': False}                    # this run just ended: load the other side's policy by itself
 
 
 class Rollout:
     def __init__(self, store: Store, controllers: list[Controller], heartbeat_s: float = HEARTBEAT_S,
-                 clips: ClipRunner | None = None, router: RouterLink | None = None, camera: Camera | None = None):
+                 clips: ClipRunner | None = None, router: RouterLink | None = None, camera: Camera | None = None,
+                 institution: str = '', scene: str = ''):
+        self.institution, self.scene = institution, scene    # where results come from, set when the station starts
         self.store, self.controllers, self.heartbeat_s, self.clips = store, controllers, heartbeat_s, clips
         self.closing: threading.Thread | None = None      # releasing the last evaluation's controllers
         self.mock = any(c.mock for c in controllers)
@@ -72,6 +79,7 @@ class Rollout:
         self.beat = time.monotonic()
         self.stop_failed = False
         self.working = False                              # a reset/start thread has not finished yet
+        self.releasing = False                            # release() has not finished yet
         self.quit = threading.Event()
         self.rendering = threading.Lock()                 # one reference preview at a time
         self.thread = threading.Thread(target=self._monitor, daemon=True)
@@ -82,10 +90,6 @@ class Rollout:
 
     def holding(self) -> bool:
         return any(c.holding() for c in self.controllers)
-
-    def _released(self) -> None:
-        if self.holding():
-            raise RuntimeError('the robot is still held by a policy: support it and press Release robot first')
 
     # ---------------------------------------------------------------- setup
     def inputs(self) -> list[str]:
@@ -128,9 +132,12 @@ class Rollout:
                        self._why(cap['kind'], cid, t, input))
                 warn = ('' if why or input != 'clip' else
                         '; '.join(self.clips.status(cid, a['take_id']).get('warnings') or []))
-                out.append({'capture_id': cid, 'take_id': a['take_id'], 'label': a.get('label') or '',
+                out.append({'capture_id': cid, 'take_id': a['take_id'], 'label': (t or a).get('label') or '',
                             'seconds': round(a['out_s'] - a['in_s'], 2), 'why': why, 'warn': warn,
-                            'kind': cap['kind'], 'in_s': a['in_s'], 'out_s': a['out_s']})
+                            'instruction': (t or a).get('instruction') or '',
+                            'kind': cap['kind'], 'in_s': a['in_s'], 'out_s': a['out_s'],
+                            # read from the take as it is now: it can be rated after approval
+                            'difficulty': difficulty(t) if t else None, 'difficulty_scale': DIFFICULTY_SCALE})
         return out
 
     def uses(self, capture_id: str) -> bool:
@@ -197,16 +204,23 @@ class Rollout:
             raise ValueError('that take is not approved')
         if take['why']:
             raise ValueError(f'this take cannot be used: {take["why"]}')
+        if take['difficulty'] is None:                    # rated before any run, so no policy can influence it
+            raise ValueError('rate the difficulty of this motion (1 to 10) first')
         if self.closing:
             self.closing.join(20)                         # or it would release what this evaluation is about to load
             if self.closing.is_alive():
                 raise RuntimeError('the last evaluation is still shutting down; try again in a moment')
         rid = f'{time.strftime("%Y%m%d-%H%M%S")}-{secrets.token_hex(2)}'
         picked = self._ask_router(rid, take, operator, input)     # before the lock: a slow router must not hold it
+        # Every controller on offer, so the wait says nothing about A and B. Outside the lock: STOP must not wait.
+        base = SONIC.resolve().parent
+        checkpoints = {c.key: fingerprint(c, base) for c in self.controllers if c.input == input and not c.available()}
         with self.lock:
             if self.s and self.s['phase'] == 'open':
                 raise RuntimeError('finish or discard the current evaluation first')
-            if any(c.active for c in self.controllers):
+            if self.releasing:
+                raise RuntimeError('the robot is being released; wait a moment')
+            if any(c.active and not c.holding() for c in self.controllers):
                 raise RuntimeError('a controller is still active; wait a moment or press STOP')
             pool = [c for c in self.controllers if c.input == input and not c.available()]
             if not pool:
@@ -223,7 +237,8 @@ class Rollout:
                       'dry_run': len(pool) == 1, 'created': time.time(), 'map': dict(zip(SIDES, pair)),
                       'sides': {x: new_side() for x in SIDES}, 'current': None, 'interventions': [],
                       'lead_s': self._lead_s(take) if input == 'clip' else 0.0,
-                      'assigned_by': assigned_by if self.router else None}
+                      'assigned_by': assigned_by if self.router else None,
+                      'checkpoints': {x: checkpoints.get(c.key) for x, c in zip(SIDES, pair)}}
             self._persist()
             for c in pool:                                # all of them, so that loading says nothing about A and B
                 try:
@@ -266,12 +281,12 @@ class Rollout:
     def public(self) -> dict:
         with self.lock:
             s = self.s
-            out = {'mock': self.mock, 'robot': self.robot, 'held': self.holding(),
+            out = {'mock': self.mock, 'robot': self.robot, 'held': self.holding(), 'releasing': self.releasing,
                    'active': any(c.active for c in self.controllers), 'stop_failed': self.stop_failed, 'session': None,
                    'camera': self.camera.status() if self.camera else None}
             if not s:
                 return out
-            sides = {x: {**{k: r[k] for k in ('state', 'outcome', 'standing', 'video', 'attempts', 'note')},
+            sides = {x: {**{k: r[k] for k in ('state', 'outcome', 'standing', 'video', 'attempts', 'note', 'takeover')},
                          **self._progress(r),
                          'elapsed': round((r['t_stop'] or time.time()) - r['t_start'], 1) if r['t_start'] else None}
                      for x, r in s['sides'].items()}
@@ -279,7 +294,7 @@ class Rollout:
                 'id': s['id'], 'take': s['take'], 'input': s['input'], 'operator': s['operator'], 'phase': s['phase'],
                 'dry_run': s['dry_run'],
                 'current': s['current'], 'sides': sides, 'interventions': list(s['interventions']),
-                'scorable': s['phase'] == 'open' and not self.holding() and all(r['state'] == 'done' and r['video'] != 'pending' for r in s['sides'].values()),
+                'scorable': s['phase'] == 'open' and all(r['state'] == 'done' and r['video'] != 'pending' for r in s['sides'].values()),
                 'reveal': {x: c.name for x, c in s['map'].items()} if s['phase'] == 'saved' else None}
             return out
 
@@ -323,15 +338,15 @@ class Rollout:
             s = self._open()
             if self.robot == 'real' and ack is not True:
                 raise RuntimeError('confirm the safety checklist first')
-            self._released()
             if side not in SIDES:
                 raise ValueError('side must be A or B')
             if any(r['state'] in MOVING for r in s['sides'].values()):
                 raise RuntimeError('wait for the current step to finish, or press STOP')
-            if self.working:
-                raise RuntimeError('wait a moment: the stopped step is still shutting down')
+            if self.working or self.releasing:
+                raise RuntimeError('wait a moment: the last step is still shutting down')
             if any(r['video'] == 'pending' for r in s['sides'].values()):
                 raise RuntimeError('wait: the last video is still being saved')
+            self._keep_requested(s)
             ctrl, prev = s['map'][side], s['current']
             if prev and prev != side and s['sides'][prev]['state'] in ('check', 'ready'):
                 s['sides'][prev]['state'] = 'idle'
@@ -343,7 +358,9 @@ class Rollout:
             ctrl.active = True                            # STOP applies from this moment
 
             # A reset that takes long must not tell the sides apart.
-            pad = max(c.reset_pad_s for c in s['map'].values())
+            rec['takeover'] = takeover = self.holding()
+            pad = max(getattr(c, 'takeover_pad_s', c.reset_pad_s) if takeover else c.reset_pad_s
+                      for c in s['map'].values())
 
             def work():
                 t0 = time.monotonic()
@@ -359,6 +376,65 @@ class Rollout:
             self._spawn(side, ctrl, work, 'check', cancel, 'reset')
             self._event(side, 'reset')
         return self.public()
+
+    def _load_next(self, side: str) -> None:
+        """After a run that left the robot held, load the other side beside the holder, if it has not run yet.
+        Nothing moves: control is only handed over by confirm()."""
+        other = SIDES[1 - SIDES.index(side)]
+        rec = self.s['sides'][other]
+        if not self.holding() or self.releasing or rec['state'] != 'idle' or rec['attempts']:
+            return
+        try:
+            self.reset(other, ack=True)
+        except (OSError, RuntimeError, ValueError):
+            self._private(f'{other}: could not be loaded by itself\n{traceback.format_exc()}')
+
+    def unload(self) -> dict:
+        """Put away the policy loaded to take over and go back to the other side's finished run. The one in control
+        is not touched."""
+        with self.lock:
+            side, rec, ctrl = self._current('resetting', 'check', 'error')
+            other = SIDES[1 - SIDES.index(side)]
+            if not (rec['takeover'] and self.holding() and self.s['sides'][other]['state'] == 'done'):
+                raise RuntimeError('there is no policy loaded to take over')
+            loading = rec['state'] == 'resetting'
+            self.cancel.set()                             # a reset still running closes its controller itself
+            self._event(side, 'unload')
+            rec.update(new_side(), attempts=rec['attempts'])
+            self.s['current'] = other
+            if not loading:
+                ctrl.close()
+        return self.public()
+
+    def _keep_requested(self, s: dict) -> None:
+        """Copy the motion the controllers are about to be given into the rollout folder: the take can be trimmed,
+        rebuilt or removed later. Both sides must get the same one."""
+        cid, tid = s['take']['capture_id'], s['take']['take_id']
+        try:
+            take = next((t for t in self.store.takes(cid) if t['take_id'] == tid), {})
+        except (KeyError, OSError):
+            return                                        # no capture behind it (mock takes)
+        processing = take.get('processing') or {}
+        src, name = ((CLIP, 'requested.rawgs.npz') if s['input'] == 'clip' else
+                     (processing.get('hpe'), 'requested.hpe.pt'))
+        if not src:
+            return
+        src = self.store.path(cid) / 'takes' / tid / src
+        if not src.is_file():
+            return                                        # mock takes have none; a real controller fails by itself
+        try:
+            data = src.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            if s.get('requested'):
+                if s['requested']['sha256'] != digest:
+                    raise RuntimeError('the motion of this take has changed since the first run: discard this '
+                                       'evaluation and start a new one')
+                return
+            (s['root'] / name).write_bytes(data)
+        except OSError as e:
+            raise RuntimeError(f'cannot keep a copy of the requested motion: {e.strerror}') from None
+        s['requested'] = {'file': name, 'sha256': digest, 'in_s': take.get('in_s'), 'out_s': take.get('out_s'),
+                          **{k: v for k, v in processing.items() if s['input'] == 'smpl' and k.startswith('pad_')}}
 
     def _spawn(self, side, ctrl, fn, then, cancel, what):
         s = self.s
@@ -394,8 +470,8 @@ class Rollout:
                         rec.update(state=rec['released_from'], note=f'Release failed. Use STOP or the remote e-stop. {details}')
                     else:
                         rec.update(state='error', note=f'{what} failed. ' + (
-                            'A deploy is still up: support the robot, then press Release robot (or STOP). ' if ctrl.holding()
-                            else 'Press Try again. ') + details)
+                            'The robot is still held: press Try again, or support it and press Release robot (or STOP). '
+                            if self.holding() else 'Press Try again. ') + details)
                 return
             with self.lock:
                 if cancel.is_set():
@@ -421,23 +497,51 @@ class Rollout:
         return self.public()
 
     def release(self) -> dict:
-        """The operator has the robot supported: end the deploy. The robot sags."""
+        """The operator has the robot supported: end the deploy that holds it. The robot sags. Works whichever side is
+        shown, and after the evaluation is saved or discarded."""
         with self.lock:
-            s = self._open()
-            side = s['current']
-            if not side or not s['map'][side].holding():
+            held = next((c for c in self.controllers if c.holding()), None)
+            if not held:
                 raise RuntimeError('no deploy is up')
-            rec, ctrl = s['sides'][side], s['map'][side]
-            if rec['state'] not in ('check', 'ready', 'done', 'error'):
-                raise RuntimeError('end the run first' if rec['state'] == 'frozen' else 'wait for the current step, or press STOP')
-            if self.working:
-                raise RuntimeError('wait a moment: the stopped step is still shutting down')
-            rec['released_from'] = back = rec['state']
-            rec.update(state='releasing', note='')
-            self.cancel = cancel = threading.Event()
-            self._event(side, 'release')
-            self._spawn(side, ctrl, lambda: ctrl.release(cancel), 'done' if back == 'done' else 'idle', cancel, 'release')
+            s = self.s if self.s and self.s['phase'] == 'open' else None
+            side = s['current'] if s else None
+            rec = s['sides'][side] if side else None
+            state = rec['state'] if rec else 'idle'
+            if state != 'resetting':
+                if state not in ('idle', 'check', 'ready', 'done', 'error'):
+                    raise RuntimeError('end the run first' if state == 'frozen' else
+                                       'wait for the current step, or press STOP')
+                if self.working or self.releasing:
+                    raise RuntimeError('wait a moment: the last step is still shutting down')
+                self.releasing = True
+                if rec and state != 'idle':
+                    rec['released_from'] = state
+                    rec.update(state='releasing', note='')
+                    self._event(side, 'release')
+                self.cancel = cancel = threading.Event()
+                threading.Thread(target=self._let_go, args=(held, s, rec, state, cancel), daemon=True).start()
+        if state == 'resetting':                          # the next one is loading: the kill switch damps both
+            self.stop()
         return self.public()
+
+    def _let_go(self, held: Controller, s: dict | None, rec: dict | None, state: str, cancel) -> None:
+        try:
+            held.release(cancel)
+            with self.lock:
+                if rec and rec['state'] == 'releasing':
+                    rec['state'] = 'done' if state == 'done' else 'idle'
+        except Cancelled:
+            pass                                          # STOP took over
+        except Exception:
+            log.warning('rollout: release failed', exc_info=not s)
+            if s:
+                with open(s['root'] / 'server.log', 'a') as f:
+                    f.write(f'release failed\n{traceback.format_exc()}\n')
+            with self.lock:
+                if rec and rec['state'] == 'releasing':
+                    rec.update(state=state, note='Release failed. Use STOP or the remote e-stop.')
+        finally:
+            self.releasing = False
 
     def start(self) -> dict:
         with self.lock:
@@ -583,10 +687,13 @@ class Rollout:
                 return 0.0
             side = s['current']
             rec, ctrl = s['sides'][side], s['map'][side]
-            if self.robot and rec['state'] in ('check', 'ready') and not ctrl.holding():
-                rec.update(state='error', note='The deploy stopped (kill switch, lost robot state or a crash). The robot is '
-                                               'not being held.')
+            if self.robot and rec['state'] in ('check', 'ready') and not ctrl.up():
+                rec.update(state='error', note='The deploy stopped (kill switch, lost robot state or a crash). ' + (
+                    'The robot is still held by the previous one.' if self.holding() else 'The robot is not being held.'))
                 self._event(side, 'deploy stopped')
+            if rec['state'] == 'done' and rec['autoload'] and rec['video'] != 'pending' and not self.working:
+                rec['autoload'] = False
+                self._load_next(side)
             if rec['state'] not in RUNNING:
                 return 0.0
             # Browser gone: freeze (keep balancing) rather than collapse the robot.
@@ -603,7 +710,8 @@ class Rollout:
             if pos is not None:
                 rec['clip_s'], rec['returning'] = pos
             if status == 'done':
-                rec.update(state='done', outcome='ended' if state == 'ending' else 'completed', video='pending', t_stop=time.time())
+                rec.update(state='done', outcome='ended' if state == 'ending' else 'completed', video='pending', t_stop=time.time(),
+                           autoload=bool(self.robot))
                 self._event(side, 'finished')
                 self._save_video(side)
                 return 0.0
@@ -627,7 +735,6 @@ class Rollout:
     def score(self, body: dict) -> dict:
         with self.lock:
             s = self._open()
-            self._released()
             if not self.public()['session']['scorable']:
                 raise RuntimeError('run both sides first (and wait for the videos)')
             sides = {}
@@ -636,9 +743,11 @@ class Rollout:
                 follow = v.get('follow')
                 if not isinstance(v.get('fell'), bool):
                     raise ValueError(f'{x}: say whether it fell')
+                if not isinstance(v.get('success'), bool):
+                    raise ValueError(f'{x}: say whether it completed the motion')
                 if type(follow) is not int or not 0 <= follow <= 100:
                     raise ValueError(f'{x}: how closely it followed must be a whole number from 0 to 100')
-                sides[x] = {'fell': v['fell'], 'follow': follow, 'observations': str(v.get('observations') or '')[:4000]}
+                sides[x] = {'success': v['success'], 'fell': v['fell'], 'follow': follow, 'observations': str(v.get('observations') or '')[:4000]}
             factors = body.get('factors') or {}
             for f in FACTORS:
                 if factors.get(f) not in FACTOR_VALUES and not (f == 'safety' and factors.get(f) == 'none'):
@@ -648,14 +757,15 @@ class Rollout:
             for x in SIDES:
                 sides[x].update({k: s['sides'][x][k] for k in ('outcome', 'attempts')}, video=f'{x.lower()}.mp4'
                                 if s['sides'][x]['video'] == 'ready' else None, controller=s['map'][x].key,
-                                controller_name=s['map'][x].name)
+                                controller_name=s['map'][x].name, checkpoint=s['checkpoints'][x])
                 if self.robot:
                     sides[x]['run_dir'] = s['sides'][x].get('run_dir')
             result = {'rollout_id': s['id'], 'take': s['take'], 'input': s['input'], 'operator': s['operator'],
-                      'saved_at': time.time(),
+                      'saved_at': time.time(), 'institution': self.institution, 'scene': self.scene,
                       'mock': self.mock, 'dry_run': s['dry_run'], 'simulator_only': self.robot != 'real', 'robot': self.robot, 'versions': self.store.versions,
                       'sides': sides, 'factors': {f: factors[f] for f in FACTORS}, 'preference': body['preference'],
                       'reason': str(body.get('reason') or '')[:4000], 'interventions': s['interventions']}
+            result['requested'] = s.get('requested')       # the copy of the motion in this folder
             if self.router:
                 result.update(assigned_by=s['assigned_by'], router_group=self._router_group(s['input']))
             _write_json(s['root'] / 'result.json', result)
@@ -672,7 +782,6 @@ class Rollout:
             s = self._open()
             if any(r['state'] in MOVING for r in s['sides'].values()):
                 raise RuntimeError('a run is in progress; End run or STOP first')
-            self._released()
             s['phase'] = 'discarded'
             self._persist()
         self._close_all()
@@ -701,13 +810,18 @@ class Rollout:
     def shutdown(self) -> None:
         """Station is closing: shut down what we started. A deploy that holds a robot is left running."""
         if self.holding():
-            log.warning('A DEPLOY IS STILL HOLDING THE ROBOT. Support the robot, then: tmux -L g1eval send-keys -t '
-                        'eval:deploy o   (or bash scripts/g1_kill.sh in sonic-workspace, or the remote e-stop)')
+            log.warning('A DEPLOY IS STILL HOLDING THE ROBOT. Support the robot, then: bash scripts/g1_kill.sh in '
+                        'sonic-workspace (or the remote e-stop)')
         self.cancel.set()
         self.quit.set()
         self.thread.join(5)
         if self.router:
             self.router.close()
         self._release()
+        for c in self.controllers:
+            try:
+                c.station_closing()
+            except Exception:
+                log.exception('rollout close')
         if self.camera:
             self.camera.close()

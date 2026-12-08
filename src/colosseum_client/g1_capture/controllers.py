@@ -22,6 +22,7 @@ import threading
 import time
 from pathlib import Path
 
+from .checkpoints import DEPLOY_FILES
 from .media import gpu_free_mb
 from .pico import SONIC
 
@@ -56,6 +57,10 @@ class Controller:
     reset_pad_s = 0.0  # how long a reset takes at most. Both sides of a pair are padded to the longer one.
     robot: str | None = None   # robot.py: 'real' (the G1) or 'sim' (the same steps in the simulator). None otherwise.
 
+    def files(self) -> list[Path]:
+        """What makes this policy behave as it does (checkpoints.py); empty if there is nothing to record."""
+        return []
+
     def available(self) -> str | None:
         """None if it can run now, else why not."""
         raise NotImplementedError
@@ -65,6 +70,9 @@ class Controller:
 
     def session_end(self) -> None:
         """That evaluation is saved or discarded, or the station is closing: release it."""
+
+    def station_closing(self) -> None:
+        """The station is exiting; session_end() has been called."""
 
     def prepare(self, take_dir: Path, log: Path) -> None:
         """Remember the take (and convert it if that is cheap to do once). `log` is private to the server."""
@@ -82,6 +90,10 @@ class Controller:
     def holding(self) -> bool:
         """A deploy is up: the robot is under its command until release() or stop()."""
         return False
+
+    def up(self) -> bool:
+        """Something of this controller is running next to or in command of the robot."""
+        return self.holding()
 
     def take_why(self, take_dir: Path) -> str:
         """Why this take may not be run, or ''."""
@@ -335,6 +347,10 @@ class SonicController(Controller):
             f.close()
             raise RuntimeError("another simulator run holds vidbench's simulator lock") from None
         self._lock_file = f
+
+    def files(self):
+        deploy = self.root / 'GR00T-WholeBodyControl/gear_sonic_deploy'
+        return [deploy / p for p in DEPLOY_FILES['sonic']]
 
     def prepare(self, take_dir, log):
         self.take_dir, self.log = Path(take_dir), Path(log)

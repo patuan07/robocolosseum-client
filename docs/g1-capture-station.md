@@ -91,7 +91,7 @@ Review tab replays `preview.json` in 3D with the joint-limit seconds per limb an
 <data>/<capture_id>/            e.g. 20261207-154858-upload-d378
   source.<ext> | source.bin(+.json)   never modified; read-only; sha256 in capture.json
   capture.json   kind, campaign, operator, versions, source sha256, work probe, state, approval
-  takes.json     takes: in/out (s and frames), label, category, difficulty, flight, verdict, processing, report
+  takes.json     takes: in/out (s and frames), label, category, difficulty (1-10, with difficulty_scale), instruction, flight, verdict, processing, report
   events.jsonl   audit log of the session
   work.mp4       video only, constant 30 fps
   takes/<take_id>/   derived only: clip.mp4, gemx/ (hpe_results.pt, overlays), gemx.log, preview.json

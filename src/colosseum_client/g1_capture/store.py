@@ -25,9 +25,15 @@ KINDS = ('pico', 'upload', 'webcam')
 VERDICTS = ('pending', 'keep', 'redo', 'discard')
 # by what the feet do: planted / on the spot but legs or hips working / travelling
 CATEGORIES = ('upper-body', 'whole-body', 'locomotion')
-TAKE_EDITABLE = {'in_s', 'out_s', 'label', 'verdict', 'category', 'difficulty', 'note'}
+TAKE_EDITABLE = {'in_s', 'out_s', 'label', 'verdict', 'category', 'difficulty', 'note', 'instruction'}
+DIFFICULTY_SCALE = 10
 _ID = re.compile(r'^[0-9]{8}-[0-9]{6}-[a-z]+-[0-9a-f]{4}$')
 _TID = re.compile(r'^t[0-9]{3,}$')
+
+
+def difficulty(take: dict) -> int | None:
+    """The take's difficulty from 1 to 10, or None if it was not rated on that scale."""
+    return take.get('difficulty') if take.get('difficulty_scale') == DIFFICULTY_SCALE else None
 
 
 def _write_json(path: Path, obj) -> None:
@@ -167,7 +173,7 @@ class Store:
                 take_id = f't{n:03d}'
             t = {'take_id': take_id, 'in_s': round(in_s, 4), 'out_s': round(out_s, 4), 'origin': origin,
                  'verdict': verdict if verdict in VERDICTS else 'pending', 'label': '', 'category': '',
-                 'difficulty': None, 'note': '', 'created': time.time(), 'edited': None,
+                 'difficulty': None, 'note': '', 'instruction': '', 'created': time.time(), 'edited': None,
                  'processing': None, **extra}
             self._frames(t)
             takes.append(t)
@@ -179,7 +185,7 @@ class Store:
     def update_take(self, cid: str, tid: str, **fields) -> dict:
         if not _TID.match(tid):
             raise KeyError(tid)
-        bad = set(fields) - TAKE_EDITABLE - {'processing', 'report'}
+        bad = set(fields) - TAKE_EDITABLE - {'processing', 'report', 'difficulty_scale'}
         if bad:
             raise ValueError(f'not editable: {sorted(bad)}')
         if 'verdict' in fields and fields['verdict'] not in VERDICTS:
@@ -196,8 +202,12 @@ class Store:
                     if {'in_s', 'out_s'} & set(fields):
                         new['in_s'], new['out_s'] = round(float(new['in_s']), 4), round(float(new['out_s']), 4)
                         self._frames(new)
-                        if t.get('processing') and t['processing'].get('state') == 'done':
-                            new['processing'] = {**t['processing'], 'stale': True}
+                        p = t.get('processing')
+                        if p and p.get('state') == 'done':
+                            # stale only if the trim differs from the one that was processed: saving the same values,
+                            # or going back to them, keeps the result
+                            was = [round(float(p.get(k, t[k])), 4) for k in ('in_s', 'out_s')]
+                            new['processing'] = {**p, 'stale': was != [new['in_s'], new['out_s']]}
                     if set(fields) - {'processing'}:
                         new['edited'] = time.time()
                     t.clear()

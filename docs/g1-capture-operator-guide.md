@@ -63,7 +63,9 @@ A **take** is one motion cut out of the recording. Wait until the capture says `
 3. Press `Enter`. For the next one, press `Esc` first.
 4. To adjust, drag a take's edge on the timeline.
 
-**Describe it** in the Takes table: label (e.g. `right hand wave`), category, difficulty 1–3, flight (did both feet
+**Describe it** in the Takes table: label (e.g. `right hand wave`), instruction (one sentence saying what the
+robot is asked to do, e.g. `Wave with your right hand.`), category, difficulty 1 (very easy) to 10
+(very hard), flight (did both feet
 leave the floor?).
 
 **Process it:** press **Process**. A 6 second take took about 2 minutes. Longer if the GPU is busy.
