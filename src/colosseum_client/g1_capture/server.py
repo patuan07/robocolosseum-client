@@ -661,6 +661,8 @@ def main() -> None:
                    help='Rollout tab uses MOCK controllers (no robot, no simulator): UI development only')
     p.add_argument('--router', default='', metavar='URL',
                    help='a router picks the A/B pair and keeps results (see g1_capture/router.py); default: all local')
+    p.add_argument('--recover', default='', metavar='ID',
+                   help='reopen this unsaved evaluation (both runs over) so that it can be scored and saved')
     p.add_argument('--gemx-remote', action='store_true',
                    help='GEM-X is done by a gemx_worker.py that takes jobs from --router; default: this station runs it')
     p.add_argument('--camera', default='', metavar='DEVICE',
@@ -682,6 +684,8 @@ def main() -> None:
     camera = Camera(a.camera) if (a.real_robot or a.robot_sim) and not a.no_camera else None
     rollout = Rollout(store, controllers, clips=clips, router=RouterLink(a.router) if a.router else None,
                       camera=camera, institution=a.institution.strip(), scene=a.scene.strip())
+    if a.recover:
+        rollout.recover(a.recover)
     app = create_app(store, pico, gemx, a.teleop_python, a.pico_preview, operator=a.operator, rollout=rollout,
                      clips=clips)
     print(f'G1 capture station: open http://127.0.0.1:{a.port}  (campaign {a.campaign}, data {store.root})')

@@ -259,6 +259,41 @@ class Rollout:
         return self.router.assign({'rollout_id': rid, **self._router_group(input), 'operator': operator,
                                    'take': {k: take[k] for k in ('capture_id', 'take_id')}, 'controllers': pool})
 
+    def recover(self, rid: str) -> None:
+        """Reopen an evaluation that was left open when the station stopped, to score and save it.
+
+        Only one whose runs are both over with their videos kept; nothing is loaded and nothing moves the robot. The
+        policy files are fingerprinted as they are now, so the result says so if they changed since the runs."""
+        with self.lock:
+            if self.s and self.s['phase'] == 'open':
+                raise RuntimeError('an evaluation is already open')
+            root = self.store.root / 'rollouts' / rid
+            doc = json.loads((root / 'session.json').read_text())
+            by_key = {c.key: c for c in self.controllers}
+            if doc['phase'] != 'open' or doc['dry_run'] or doc['mock'] != self.mock:
+                raise RuntimeError('that evaluation is not an unsaved one of this station')
+            if not set(doc['controllers'].values()) <= set(by_key):
+                raise RuntimeError('this station does not have the controllers of that evaluation')
+            sides = {x: {**new_side(), **doc['sides'][x]} for x in SIDES}
+            for x, r in sides.items():
+                if r['state'] != 'done' or r['video'] != 'ready' or not (root / f'{x.lower()}.mp4').is_file():
+                    raise RuntimeError(f'side {x} did not finish with a video; discard it instead')
+            pair = [by_key[doc['controllers'][x]] for x in SIDES]
+            take = doc['take']
+            kept = sorted(root.glob('requested.*'))
+            requested = None
+            if kept:
+                requested = {'file': kept[0].name, 'sha256': hashlib.sha256(kept[0].read_bytes()).hexdigest(),
+                             'in_s': take.get('in_s'), 'out_s': take.get('out_s')}
+            base = SONIC.resolve().parent
+            self.s = {'id': rid, 'root': root, 'take': take, 'input': doc['input'], 'operator': doc['operator'],
+                      'phase': 'open', 'dry_run': False, 'created': doc['created'], 'map': dict(zip(SIDES, pair)),
+                      'sides': sides, 'current': None, 'interventions': doc['interventions'],
+                      'lead_s': self._lead_s(take) if doc['input'] == 'clip' else 0.0, 'assigned_by': None,
+                      'checkpoints': {x: fingerprint(c, base) for x, c in zip(SIDES, pair)}, 'requested': requested}
+            self._private('recovered after the station stopped: both runs were over; policy files fingerprinted now')
+            self._persist()
+
     def _lead_s(self, take: dict) -> float:
         """How much of the clip comes before the take: standing still, then moving into the first pose."""
         if self.clips is None:

@@ -135,7 +135,8 @@ All in `src/colosseum_client/g1_capture/`:
 | --- | --- |
 | `router.py` | the router: pair picking, records, files, job queue |
 | `router_client.py` | station side: assignment, sending results and files |
-| `rollout.py` | where an evaluation asks, saves and discards |
+| `rollout.py` | where an evaluation asks, saves and discards (and `recover`) |
+| `import_results.py` | one-off: sends results saved before the router was used |
 | `gemx_remote.py` | station side of a GEM-X job |
 | `gemx_worker.py` | the worker |
 | `media.py` | `GemxQueue`: local or remote GEM-X |
@@ -147,7 +148,9 @@ Tests: `tests/test_router.py`, `tests/test_gemx_remote.py` (fake GEM-X).
 - A result the router refuses is marked `"ok": false` in `router_sent.json`; it and its files are not sent again.
 - An evaluation that is never saved, or whose discard did not reach the router, also stays `open`.
 - The API never reveals an open assignment, but the router's data folder does. Do not open it while scoring.
-- Results made before `--router` was used are not sent.
+- Results made before `--router` was used are not sent by the station. `import_results` (see
+  [g1-capture-run.md](g1-capture-run.md#using-the-stand-in-router-optional)) sends them once, as pairs the station
+  picked, and the station then uploads their files like any other.
 - Scores edited after the router received a result are not sent again.
 - The router keeps a second copy of the files, so it needs disk space.
 - No authentication or encryption; same PC only.

@@ -314,6 +314,33 @@ def test_blinding_until_saved(ro, tmp_path):
     assert [doc['sides'][x]['success'] for x in 'AB'] == [True, False] and doc['take']['difficulty'] == 4
 
 
+def test_an_evaluation_left_open_when_the_station_stopped_can_be_scored(ro, tmp_path, monkeypatch):
+    run_side(ro, 'A')
+    run_side(ro, 'B')
+    rid, mapping = ro.s['id'], {x: c.key for x, c in ro.s['map'].items()}
+    ro.shutdown()
+    again = make(tmp_path, monkeypatch)                   # the station is started again on the same data
+    assert not again.public()['session']
+    again.recover(rid)
+    assert again.public()['session']['scorable'] and not again.public()['session']['reveal']
+    assert {x: c.key for x, c in again.s['map'].items()} == mapping
+    assert again.score(SCORE)['session']['phase'] == 'saved'
+    assert json.loads((again.s['root'] / 'result.json').read_text())['preference'] == 'A'
+    with pytest.raises(RuntimeError, match='not an unsaved'):
+        again.recover(rid)
+    again.shutdown()
+
+
+def test_an_evaluation_whose_runs_are_not_over_is_not_recovered(ro, tmp_path, monkeypatch):
+    run_side(ro, 'A')
+    rid = ro.s['id']
+    ro.shutdown()
+    again = make(tmp_path, monkeypatch)
+    with pytest.raises(RuntimeError, match='side B'):
+        again.recover(rid)
+    again.shutdown()
+
+
 def test_an_unrated_motion_cannot_be_evaluated(tmp_path, monkeypatch):
     r = make(tmp_path, monkeypatch)
     monkeypatch.setattr(Rollout, 'takes', lambda self, *a: [{**TAKE, 'difficulty': None}])
@@ -526,3 +553,21 @@ def test_the_take_list_shows_the_label_as_it_is_now(tmp_path):
     ro.store.takes = lambda cid: [dict(old, label='two punches')]       # renamed after approval
     assert [t['label'] for t in ro.takes()] == ['two punches']
     ro.quit.set()
+
+
+def test_old_results_are_imported_into_a_router_once(tmp_path):
+    from fastapi.testclient import TestClient as Client
+    from colosseum_client.g1_capture.import_results import import_results
+    from colosseum_client.g1_capture.router import create_router
+    rollouts = tmp_path / 'rollouts'
+    for rid, extra in (('r1', {}), ('r2', {'assigned_by': 'router'}), ('r3', {'dry_run': True})):
+        (rollouts / rid).mkdir(parents=True)
+        (rollouts / rid / 'result.json').write_text(json.dumps({
+            'rollout_id': rid, 'input': 'clip', 'robot': 'real', 'mock': False, 'take': {'capture_id': 'c', 'take_id': 't'},
+            'sides': {'A': {'controller': 'x'}, 'B': {'controller': 'y'}}, **extra}))
+    router = Client(create_router(tmp_path / 'router'))
+    assert import_results(rollouts, router, 'pilot-1') == {'sent': 1, 'already': 0, 'skipped': 2, 'refused': 0}
+    assert import_results(rollouts, router, 'pilot-1') == {'sent': 0, 'already': 1, 'skipped': 2, 'refused': 0}
+    pair = router.post('/g1/eval/next', json={'rollout_id': 'new', 'campaign': 'pilot-1', 'mode': 'real', 'input': 'clip',
+                                              'take': {'capture_id': 'c', 'take_id': 't'}, 'controllers': ['x', 'y', 'z']}).json()
+    assert 'z' in pair.values()                           # x and y already have an evaluation, z has none

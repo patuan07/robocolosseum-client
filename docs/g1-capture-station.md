@@ -35,6 +35,7 @@ Needs the `gui` extra (FastAPI, uvicorn) and, for video, `ffmpeg` and `ffprobe` 
 | `--real-robot`, `--robot-sim`, `--mock-rollout` | off | what the Rollout tab drives (at most one); none: simulator |
 | `--camera`, `--no-camera` | RealSense D405 | camera that films runs with `--real-robot` and `--robot-sim` |
 | `--router`, `--gemx-remote` | empty, off | see [g1-router.md](g1-router.md) |
+| `--recover ID` | empty | reopen an evaluation left unsaved when the station stopped, to score and save it (see [g1-capture-run.md](g1-capture-run.md#if-something-is-wrong)) |
 
 At startup the server records versions into every new capture: git commit and dirty flag of this client, of
 `~/sonic` and of `~/sonic/GEM-X`, and the sha256 of `scripts/rm_jump/pico_retarget.py`. A red `*` in the header means

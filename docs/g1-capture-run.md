@@ -328,6 +328,22 @@ submitted, so an open one stays blind.
 | Processing says `waiting for GPU` | Someone else is using the GPU. It starts by itself when 7000 MB are free. Do not stop their process |
 | Processing says `failed` | Read `<data>/<capture_id>/takes/<take_id>/gemx.log`, then press Process again |
 | Red names with `*` in the header | Code with uncommitted changes. It is recorded with the data; tell whoever maintains the station |
+| The station was stopped before you saved an evaluation | Start it again with the same options plus `--recover <id>`, where `<id>` is the folder in `<data>/rollouts/` whose `session.json` says `"phase": "open"`. See below |
+
+### Saving an evaluation left open
+
+An evaluation is kept in `rollouts/<id>/session.json` while it is open, but the station does not reopen it by itself.
+`--recover <id>` reopens it on the Rollout tab so you can score and save it, or discard it:
+
+```bash
+.venv/bin/python -m colosseum_client.g1_capture.server --campaign pilot-1 --operator <name> --real-robot --router http://127.0.0.1:8790 --recover <id>
+```
+
+It is refused unless both runs finished with a video, the station has both controllers, it is not a dry run, and it was
+made by a station of the same kind (mock or not). It does not start anything and does not move the robot. The policy
+files are fingerprinted when you recover, not when they ran, and the evaluation's `server.log` says so. The page stays blind, but the folder name
+and `session.json` contain the policy names: do not open them before you have scored. Only one evaluation can be open,
+so recover before starting a new one.
 
 For options and the data layout, see [g1-capture-station.md](g1-capture-station.md).
 
@@ -348,6 +364,18 @@ authentication and is not the RoboColosseum Router. Start it in its own terminal
 
 If the router is down, the station picks the pair itself (`"assigned_by": "station"` in `result.json`; the page does not
 say so) and sends the result later. `router_sent.json` next to a result marks it as handled. Without `--router` nothing changes. Only evaluations made with `--router` are sent.
+
+To give the router the evaluations saved before you used it, so that it counts them when it picks pairs (otherwise a
+policy that was compared less often looks new to it and is not favoured):
+
+```bash
+.venv/bin/python -m colosseum_client.g1_capture.import_results --data ~/g1_captures --router http://127.0.0.1:8790 --campaign pilot-1
+```
+
+Use the `--campaign` the station runs with. It sends each result without a router mark as a pair the station picked by
+itself, skips dry runs, and writes `router_sent.json` beside it, so running it again sends nothing twice. It changes
+nothing else in `<data>`. The videos and take files follow the next time the station runs with `--router` and no
+controller is busy.
 
 After a result, the station uploads the two videos, the original recording and the take (not logs, GEM-X's intermediate
 features, or the run folders in sonic-workspace). Uploads pause while a controller is busy. `router_files.json` marks an
