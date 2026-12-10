@@ -69,8 +69,8 @@ class Records:
     def pick(self, group: dict, take: list, pool: list[str]) -> tuple[str, str]:
         """The least compared pair, in random order (which one is A says nothing).
 
-        Fewest on this take first, then the two controllers that were evaluated least, then the rarest pair. Open
-        evaluations count, so that two stations do not get the same pair; discarded ones and dry runs do not."""
+        Fewest on this take first, then the two controllers that were evaluated least, then the rarest pair. Open and
+        held evaluations count, so that two stations do not get the same pair; discarded ones and dry runs do not."""
         on_take: dict[tuple, int] = {}
         pairs: dict[tuple, int] = {}
         single: dict[str, int] = {}
@@ -164,7 +164,7 @@ def create_router(root: Path, lease_s: float = LEASE_S) -> FastAPI:
                 doc = {'rollout_id': rid, **group, 'take': take, 'operator': str(body.get('operator') or ''),
                        'controllers': [a, b], 'assigned_by': 'router', 'assigned_at': time.time(), 'state': 'open'}
                 records.put(doc)
-            elif doc['state'] != 'open' or doc['take'] != take or not set(doc['controllers']) <= set(pool):
+            elif doc['state'] not in ('open', 'held') or doc['take'] != take or not set(doc['controllers']) <= set(pool):
                 raise HTTPException(409, 'this evaluation id was already used')
         return dict(zip('AB', doc['controllers']))      # asked again (a lost reply): the same answer
 
@@ -202,8 +202,20 @@ def create_router(root: Path, lease_s: float = LEASE_S) -> FastAPI:
     def abort(rid: str):
         with records.lock:
             doc = records.get(rid)
-            if doc and doc['state'] == 'open':
+            if doc and doc['state'] in ('open', 'held'):
                 doc['state'] = 'aborted'
+                records.put(doc)
+        return {'ok': True}
+
+    @app.post('/g1/eval/{rid}/hold')
+    def hold(rid: str):
+        """The station saved it with an empty text box: not scored yet and not sent. It keeps counting for pairing, like
+        an open one, so its take and pair are not offered again. The result moves it to done; abort discards it."""
+        with records.lock:
+            doc = records.get(rid)
+            if doc and doc['state'] == 'open':
+                doc['state'] = 'held'
+                doc['held_at'] = time.time()
                 records.put(doc)
         return {'ok': True}
 

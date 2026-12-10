@@ -120,6 +120,7 @@ not know whether a robot run is active, so do not process takes during a SONIC o
 | --- | --- | --- |
 | `POST /g1/eval/next` | station | assign the pair (asking again gives the same answer) |
 | `POST /g1/eval/{id}/result`, `/abort`, `/files` | station | save, discard, list files |
+| `POST /g1/eval/{id}/hold` | station (not called yet) | mark an `open` evaluation `held` (unfinished); counts for pairing like `open`; the result makes it `done`, abort discards it |
 | `HEAD`, `PUT`, `GET /g1/files/{sha256}` | both | file contents, checked against the checksum on upload |
 | `POST /g1/jobs`, `GET /g1/jobs/{id}`, `POST .../cancel` | station | queue, watch, cancel |
 | `POST /g1/jobs/claim`, `.../heartbeat`, `.../finish` | worker | take and complete a job |
@@ -142,6 +143,14 @@ All in `src/colosseum_client/g1_capture/`:
 | `media.py` | `GemxQueue`: local or remote GEM-X |
 
 Tests: `tests/test_router.py`, `tests/test_gemx_remote.py` (fake GEM-X).
+
+## Unfinished evaluations
+
+An evaluation saved with an empty text box waits in `<data>/unfinished/` (see
+[g1-capture-run.md](g1-capture-run.md#scoring-now-writing-later-the-unfinished-tab)) and is **not sent**. At the router
+it stays `open`, which still counts for pairing, so the take and pair are not offered again. When the last box is filled
+the result moves to `rollouts/` and the next send loop (within 30 s) delivers it and its files like any other. A
+discarded evaluation is aborted as before.
 
 ## Known limits
 

@@ -44,6 +44,19 @@ def test_discarded_evaluations_do_not_count(api):
     assert tuple(first) in again and len(again) == 3
 
 
+def test_held_evaluations_still_count_and_can_finish_or_be_discarded(api):
+    first = tuple(sorted(api.post('/g1/eval/next', json=request('r0')).json().values()))
+    assert api.post('/g1/eval/r0/hold').json() == {'ok': True}
+    assert api.get('/g1/status').json() == {'evaluations': {'held': 1}}
+    assert api.post('/g1/eval/r0/hold').json() == {'ok': True}                        # asking twice changes nothing
+    assert api.post('/g1/eval/nope/hold').json() == {'ok': True}                      # unknown id: nothing to hold
+    later = [tuple(sorted(api.post('/g1/eval/next', json=request(f'r{i}')).json().values())) for i in range(1, 3)]
+    assert first not in later                                                         # the held pair is not offered again
+    assert sorted(api.post('/g1/eval/next', json=request('r0')).json().values()) == list(first)
+    api.post('/g1/eval/r0/abort')
+    assert api.get('/g1/status').json()['evaluations']['aborted'] == 1
+
+
 def test_browsers_and_bad_ids_are_refused(api):
     assert api.post('/g1/eval/next', json=request('r0'), headers={'Origin': 'http://evil.example'}).status_code == 403
     assert api.get('/g1/status', headers={'Host': 'evil.example'}).status_code == 403
