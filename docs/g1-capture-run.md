@@ -177,7 +177,8 @@ None of the controllers is told where it is on the floor, so a long freeze can d
 Saved under `<data>/rollouts/<id>/`: `result.json` (scores, preference, reason, controllers, freeze/stop times),
 `a.mp4`, `b.mp4`, `a.npy`, `b.npy` (simulator qpos), `requested.rawgs.npz` (a copy of the G1 clip the controllers were
 given; `requested.hpe.pt` for SMPL input), and `session.json` and `server.log`, which **name the controllers**:
-do not open them while scoring.
+do not open them while scoring. If any of the three text boxes is empty at save, the evaluation goes to
+`<data>/unfinished/<id>/` instead (see [Scoring now, writing later](#scoring-now-writing-later-the-unfinished-tab)).
 
 To add a controller, subclass `Controller` in `g1_capture/controllers.py` and add it to `real_controllers()`.
 
@@ -303,9 +304,9 @@ The Leaderboard still counts by policy name, whatever the version.
 
 ## Evaluations and Leaderboard tabs
 
-Views of the saved evaluations (`<data>/rollouts/<id>/result.json`). **Real G1** and **Simulator** results are
-switched at the top and never mixed. Mock and dry runs are left out, and an evaluation appears only after its scores are
-submitted, so an open one stays blind.
+Views of the saved evaluations (`<data>/rollouts/<id>/result.json`). Only runs on the **real G1** are listed and
+ranked; simulator, mock and dry runs are left out (a simulator run is still saved, it just does not show here), and an
+evaluation appears only after its scores are submitted, so an open one stays blind.
 
 - **Evaluations**: every comparison, newest first, with search and a filter by pick. Selecting one shows both policies,
   the scores, notes and videos (**Play both**). Older results have no difficulty or completion answer.
@@ -317,6 +318,50 @@ submitted, so an open one stays blind.
   the result keeps the old version.
 - **Leaderboard**: wins, ties, losses and win % per policy, from the overall preference. A tie counts as half a win.
   There is no rating yet.
+
+## Scoring now, writing later (the Unfinished tab)
+
+Lab time is short, so the text can wait. Score each evaluation blind as usual (completed, fell, followed, the four
+comparisons, the overall pick) and leave the three text boxes ("What did A do?", "What did B do?", "Why this
+preference?") empty, or fill only some. Press **Submit and load next**.
+
+- **Any empty box** at save: the evaluation is written to `<data>/unfinished/<id>/` (scores, videos, `session.json`),
+  not to `rollouts/`. It is **not** in Evaluations, the Leaderboard, the site export or the results sent to the router.
+  The Rollout page says so after saving. `server.log` stays in `rollouts/<id>/` (the controller holding the robot is
+  still writing to it); the scores are kept in `result.pending.json` until the move is done. Mock and dry runs are not
+  held back.
+- **It still counts for pairing.** The router (or the station) treats it as evaluated, so the same take and pair are not
+  offered again. At the router it stays `open` until the result is sent.
+- **All three boxes filled**: it moves to `rollouts/<id>/`, `result.json` gets `completed_later` (when, who, how
+  (`station` or `import`) and which boxes were empty at save), and it appears in Evaluations; the router link sends it
+  within about 30 s. `rollouts/` only ever holds finished evaluations. Evaluations saved before this existed stay where
+  they are.
+- Every box must be filled. There is no "nothing to add" option.
+
+**At the lab: Unfinished tab.** Lists them (count in the tab title). Policy names are never shown. Each has both videos,
+the scores and the three boxes; *Save notes* writes the boxes you filled (an empty box never erases a saved one) and
+moves the evaluation once all three are filled. A warning at the top reminds you to **import notes written at home
+before filling anything in here**, because an import replaces what is typed here.
+
+**At home: the review folder.**
+
+```bash
+# in the lab: write the folder onto the USB stick (videos, scores, index.html; no policy names)
+.venv/bin/python -m colosseum_client.g1_capture.unfinished export /media/<usb>/notes --data ~/g1_captures
+# at home: copy the folder off the stick, open index.html in the browser, fill the boxes (partly is fine)
+# back in the lab: with the folder plugged in
+.venv/bin/python -m colosseum_client.g1_capture.unfinished import /media/<usb>/notes --data ~/g1_captures --by tuan
+```
+
+`index.html` shows existing notes first. Press **Choose this folder** once and `notes.json` is written into the folder as
+you type (Chrome, Edge). Brave may have this switched off (`brave://flags/#file-system-access-api`; not verified): then
+the button is hidden or does nothing, so use **Download notes.json** now and then and drop the file into the folder. Notes
+are also kept in that browser's local storage. Exporting again never touches `notes.json`.
+
+Import prints how many were finished, how many still miss a box (listed), ones already in `rollouts/` and ones it does not
+know. Text from the folder **overwrites** what is in the lab copy; empty boxes never erase.
+
+Not tested on a real run or in Brave itself, only with scratch data and the station in mock mode.
 
 ## If something is wrong
 

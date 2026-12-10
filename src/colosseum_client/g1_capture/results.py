@@ -27,7 +27,6 @@ SIDES = ('A', 'B')
 FACTORS = ('speed', 'smoothness', 'safety', 'precision')
 FACTOR_VALUES = ('A2', 'A1', 'tie', 'B1', 'B2')           # as in the RoboColosseum eval station
 SIDE_SCORES = ('success', 'fell', 'follow', 'observations')
-PLACES = ('real', 'sim')          # real: the G1 itself; sim: the simulator, also when practising the robot steps
 
 
 def checked_scores(body: dict, saved: dict | None = None) -> dict:
@@ -104,8 +103,8 @@ def _load(folder: Path) -> dict | None:
         return None
     try:
         r = json.loads(path.read_text())
-        if r.get('mock') or r.get('dry_run'):
-            return None
+        if r.get('mock') or r.get('dry_run') or r.get('simulator_only', True) is not False:
+            return None                                  # only runs on the real G1 are listed and ranked
         sides = {}
         for x in SIDES:
             s = r['sides'][x]
@@ -116,7 +115,6 @@ def _load(folder: Path) -> dict | None:
             raise ValueError('unknown preference')
         take = r['take']
         return {'id': folder.name, 'saved_at': float(r['saved_at']), 'operator': str(r.get('operator') or ''),
-                'place': 'real' if r.get('simulator_only', True) is False else 'sim',
                 'input': str(r.get('input') or 'clip'),
                 'take': {k: take.get(k) for k in ('capture_id', 'take_id', 'label', 'seconds', 'difficulty', 'difficulty_scale', 'instruction')},
                 'institution': str(r.get('institution') or ''), 'scene': str(r.get('scene') or ''),
@@ -186,7 +184,7 @@ def add_result_routes(app: FastAPI, rollouts: Path, operator: str = '') -> None:
     def results():
         found = evaluations(rollouts)
         return {'evaluations': found,
-                'leaderboard': {p: leaderboard([r for r in found if r['place'] == p]) for p in PLACES}}
+                'leaderboard': leaderboard(found)}
 
     @app.get('/api/results/{rid}/video/{side}')
     def result_video(rid: str, side: str):

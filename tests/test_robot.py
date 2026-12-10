@@ -116,6 +116,9 @@ def release(ro, x):
     wait_for(lambda: not ro.public()['held'] and not ro.releasing and not ro.working)
 
 
+FULL = {**SCORE, 'sides': {x: {**v, 'observations': f'{x} did it'} for x, v in SCORE['sides'].items()}}
+
+
 def saved(tmp_path):
     return [json.loads(p.read_text()) for p in (tmp_path / 'data/rollouts').glob('*/result.json')]
 
@@ -134,7 +137,7 @@ def test_the_second_side_takes_over_without_a_release(rig):
     assert second.holding() and not first.up() and not first.active
     run_side_from_ready(ro, 'B')
     assert ro.public()['session']['scorable']
-    ro.score(SCORE)
+    ro.score(FULL)
     wait_for(lambda: not ro.closing.is_alive())
     assert ro.public()['held'] and ro.public()['active'] and host.alive()     # saved; the robot still stands
     assert saved(tmp_path)[0]['simulator_only'] and saved(tmp_path)[0]['robot'] == 'sim'
@@ -264,3 +267,23 @@ def test_the_real_robot_needs_the_checklist_but_no_rehearsal(rig, tmp_path):
     take = tmp_path / 'take'
     take.mkdir()
     assert not any(c.take_why(take) for c in controllers)
+
+
+def test_an_unfinished_evaluation_leaves_the_robot_holder_its_log(rig):
+    """The controller that holds the robot keeps writing to server.log and starts the host with it: moving the folder
+    out from under it must not break the release that follows."""
+    ro, host, tmp_path = rig
+    run_side(ro, 'A')
+    arm(ro, 'B')
+    ro.confirm()
+    wait_for(lambda: side(ro, 'B')['state'] == 'ready' and not ro.working)
+    run_side_from_ready(ro, 'B')
+    root = ro.s['root']
+    assert ro.score(SCORE)['session']['unfinished'] == ['B']                  # B has no observations
+    wait_for(lambda: not ro.closing.is_alive())
+    assert saved(tmp_path) == [] and (tmp_path / 'data/unfinished' / root.name / 'result.json').is_file()
+    assert [p.name for p in root.iterdir()] == ['server.log'] and ro.public()['held']
+    ro.release()
+    wait_for(lambda: not ro.public()['held'] and not ro.releasing)
+    assert 'is over and the robot is still held' in (root / 'server.log').read_text()
+    assert [p.name for p in root.iterdir()] == ['server.log'] and commands(tmp_path).count('release') == 1

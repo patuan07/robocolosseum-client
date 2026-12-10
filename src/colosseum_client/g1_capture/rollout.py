@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import random
 import secrets
 import threading
@@ -29,6 +30,7 @@ from .clips import CLIP, ClipRunner
 from .controllers import Cancelled, Controller, pause, render
 from .pico import SONIC
 from .results import FACTORS, checked_scores
+from .unfinished import DIR as UNFINISHED, holds_back, missing
 from .router_client import RouterLink
 from .store import DIFFICULTY_SCALE, Store, _write_json, difficulty
 
@@ -85,6 +87,7 @@ class Rollout:
         self.thread.start()
         self.router = router                              # picks the pair and keeps results; None: all local
         if router:
+            router.take_now = self._take_now              # a link that reports difficulty and instruction reads them here
             router.start(store.root / 'rollouts', lambda: self.holding() or any(c.active for c in self.controllers))
 
     def holding(self) -> bool:
@@ -139,6 +142,14 @@ class Rollout:
                             'difficulty': difficulty(t) if t else None, 'difficulty_scale': DIFFICULTY_SCALE})
         return out
 
+    def _take_now(self, capture_id: str, take_id: str) -> dict | None:
+        """The take as it is now (instruction, difficulty), or None."""
+        try:
+            t = next(t for t in self.store.takes(capture_id) if t['take_id'] == take_id)
+        except (StopIteration, OSError, ValueError, KeyError):
+            return None
+        return {'instruction': t.get('instruction') or '', 'difficulty': difficulty(t)}
+
     def uses(self, capture_id: str) -> bool:
         """Whether an evaluation that is still open works on a take of this capture."""
         s = self.s
@@ -147,7 +158,10 @@ class Rollout:
     def _evaluations(self) -> dict[tuple, int]:
         """How many saved results each take already has."""
         count: dict[tuple, int] = {}
-        for path in (self.store.root / 'rollouts').glob('*/result.json'):
+        for path in [*(self.store.root / 'rollouts').glob('*/result.json'),
+                     # saved with an empty box and not moved yet: the next suggestion comes right after the save
+                     *(self.store.root / 'rollouts').glob('*/result.pending.json'),
+                     *(self.store.root / UNFINISHED).glob('*/result.json')]:         # waiting for notes: still evaluated
             try:
                 result = json.loads(path.read_text())
                 if result.get('mock') == self.mock and result.get('simulator_only', True) == (self.robot != 'real'):
@@ -257,6 +271,7 @@ class Rollout:
         if len(pool) < 2:
             return None
         return self.router.assign({'rollout_id': rid, **self._router_group(input), 'operator': operator,
+                                   'instruction': take.get('instruction') or '',
                                    'take': {k: take[k] for k in ('capture_id', 'take_id')}, 'controllers': pool})
 
     def recover(self, rid: str) -> None:
@@ -329,7 +344,8 @@ class Rollout:
                 'dry_run': s['dry_run'],
                 'current': s['current'], 'sides': sides, 'interventions': list(s['interventions']),
                 'scorable': s['phase'] == 'open' and all(r['state'] == 'done' and r['video'] != 'pending' for r in s['sides'].values()),
-                'reveal': {x: c.name for x, c in s['map'].items()} if s['phase'] == 'saved' else None}
+                'reveal': {x: c.name for x, c in s['map'].items()} if s['phase'] == 'saved' else None,
+                'unfinished': s.get('unfinished')}      # which text boxes were empty: it waits in unfinished/
             return out
 
     def _persist(self) -> None:
@@ -787,13 +803,41 @@ class Rollout:
             result['requested'] = s.get('requested')       # the copy of the motion in this folder
             if self.router:
                 result.update(assigned_by=s['assigned_by'], router_group=self._router_group(s['input']))
-            _write_json(s['root'] / 'result.json', result)
+            empty = missing(result) if holds_back(result) else []
+            if empty:
+                # An empty text box: the evaluation waits in <data>/unfinished/ (unfinished.py) and is not counted.
+                # The scores are kept at once in result.pending.json, and move with the folder once it is released.
+                result['unfinished'] = {'missing': empty, 'at_save': empty}
+                s['unfinished'] = empty
+                _write_json(s['root'] / 'result.pending.json', result)
+            else:
+                _write_json(s['root'] / 'result.json', result)
             s['phase'] = 'saved'
             self._persist()
-        self._close_all()
-        if self.router:
+        self._close_all(lambda: self._shelve(s['id']) if empty else None)
+        if self.router and not empty:
             self.router.kick()
         return self.public()
+
+    def _shelve(self, rid: str) -> None:
+        """Move a saved evaluation that is missing some text into <data>/unfinished/, after the controllers are released.
+
+        server.log stays where it is: a controller that holds the robot keeps writing to that path, also when the next
+        evaluation or the release comes, and must not find it gone. A folder with only a log in it is not an evaluation
+        to anything that reads rollouts/ (they look for result.json)."""
+        with self.lock:
+            s = self.s
+            if not s or s['id'] != rid:
+                return
+            root, dest = s['root'], self.store.root / UNFINISHED / rid
+            try:
+                dest.mkdir(parents=True)
+                for p in [q for q in root.iterdir() if q.name != 'server.log']:
+                    os.rename(p, dest / p.name)
+                os.replace(dest / 'result.pending.json', dest / 'result.json')
+            except OSError:
+                log.exception('could not move evaluation %s to %s; its scores are in %s', rid, dest,
+                              root / 'result.pending.json')
 
     def discard(self) -> dict:
         """Drop the open evaluation without revealing anything."""
@@ -822,8 +866,12 @@ class Rollout:
                 except Exception:
                     log.exception('rollout close')
 
-    def _close_all(self) -> None:
-        self.closing = threading.Thread(target=self._release, daemon=True)
+    def _close_all(self, then=None) -> None:
+        def run():
+            self._release()
+            if then:
+                then()
+        self.closing = threading.Thread(target=run, daemon=True)
         self.closing.start()
 
     def shutdown(self) -> None:

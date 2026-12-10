@@ -60,7 +60,8 @@ uncommitted changes.
    A take can be at most 20 s: longer ones are saved but refused at Process (so they can't be approved) until
    trimmed or split.
 4. **Library.** *Approve kept takes* writes `approved.json`. Every kept take must be processed (and not edited since).
-5. **Rollout**, **Evaluations**, **Leaderboard.** Blind A/B of controllers, the saved results (scores can be edited) and
+5. **Rollout**, **Unfinished**, **Evaluations**, **Leaderboard.** Blind A/B of controllers, the evaluations still
+   waiting for text (`unfinished.py`; also exported to a USB review page), the saved results (scores can be edited) and
    win counts. See [g1-capture-run.md](g1-capture-run.md).
 
 ### Review keys
@@ -104,7 +105,8 @@ Review tab replays `preview.json` in 3D with the joint-limit seconds per limb an
   work.mp4       video only, constant 30 fps
   takes/<take_id>/   derived only: clip.mp4, gemx/ (hpe_results.pt, overlays), gemx.log, preview.json
   approved.json  take ids queued for playback, with campaign and versions
-<data>/rollouts/<id>/       one evaluation: result.json (with `edits` if changed), run videos, a copy of the requested motion
+<data>/rollouts/<id>/       one finished evaluation: result.json (with `edits` if changed, `completed_later` if its notes came later), run videos, a copy of the requested motion
+<data>/unfinished/<id>/     scored but with an empty text box: same files, not counted anywhere until all three boxes are filled
 ```
 
 Capture states: `recording`, `normalizing`, `ready`, `rejected`, `failed`, `empty`.
@@ -113,7 +115,7 @@ Capture states: `recording`, `normalizing`, `ready`, `rejected`, `failed`, `empt
 
 `/api/state`, `/api/preflight?kind=pico|video`, `/api/captures` (+ `/{cid}`, `/source?ext=`, `/live_markers`,
 `/takes`, `/takes/{tid}/process`, `/takes/{tid}/preview`, `/approve`), `/api/pico/{start,cmd,stop}`, `/api/rollout/...`,
-`/api/results` (+ `/{rid}/edit`), `/media/{cid}/...`
+`/api/results` (+ `/{rid}/edit`), `/api/unfinished` (+ `/{rid}/notes`, `/{rid}/video/{A|B}`), `/media/{cid}/...`
 (`work.mp4` and `takes/**` only, with Range), WebSocket `/ws/pico` (latest-only frames at up to 30 Hz, events, stats).
 
 ## G1 preview for video takes

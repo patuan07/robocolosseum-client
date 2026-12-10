@@ -43,6 +43,7 @@ main { max-width: 1320px; margin: 0 auto; padding: 26px 20px 70px; }
 .hero { display: none; margin-bottom: 22px; }
 main:has(#tab-preflight.on) .hero-preflight, main:has(#tab-capture.on) .hero-capture,
 main:has(#tab-review.on) .hero-review, main:has(#tab-library.on) .hero-library, main:has(#tab-rollout.on) .hero-rollout,
+main:has(#tab-unfinished.on) .hero-unfinished,
 main:has(#tab-evaluations.on) .hero-evaluations, main:has(#tab-leaderboard.on) .hero-leaderboard { display: block; }
 .eyebrow { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .08em; color: var(--accent); }
 h1 { font: 500 40px/1.1 var(--serif); margin: 6px 0 8px; letter-spacing: -.01em; }
@@ -281,3 +282,8 @@ nav button.plain::before { display: none; }
   nav button { padding: 7px 8px; font-size: 14px; }
   nav button::before { display: none; }
 }
+
+/* Unfinished tab: evaluations waiting for their text */
+#un-badge:not(:empty) { margin-left: 6px; padding: 0 7px; border-radius: 999px; background: var(--warn, #d97706); color: #fff; font-size: 12px; }
+.un-box textarea { width: 100%; }
+.un-box.empty textarea { outline: 2px solid var(--warn, #d97706); }

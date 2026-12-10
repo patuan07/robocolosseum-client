@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G1 evaluations: notes</title>
+<style>
+  :root { color-scheme: light dark; --a: #2563eb; --b: #ea580c; --ok: #15803d; --warn: #b45309; --line: #8884; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, sans-serif; display: grid; grid-template-columns: 300px 1fr; height: 100vh; }
+  aside { border-right: 1px solid var(--line); overflow: auto; }
+  main { overflow: auto; padding: 16px 20px 60px; }
+  h1 { font-size: 16px; margin: 0; padding: 12px 14px; }
+  .muted { opacity: .7; font-size: 13px; }
+  #folder { padding: 0 14px 12px; border-bottom: 1px solid var(--line); }
+  #folder .state { margin: 6px 0; font-size: 13px; }
+  #folder .state.bad { color: var(--warn); font-weight: 600; }
+  button { font: inherit; padding: 5px 10px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
+  button.primary { background: var(--a); color: #fff; border-color: var(--a); }
+  #list button { display: block; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 9px 14px; }
+  #list button.on { background: #2563eb22; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: var(--warn); }
+  .dot.full { background: var(--ok); }
+  .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .side { border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  .chip { display: inline-block; padding: 1px 9px; border-radius: 999px; color: #fff; font-weight: 700; font-size: 13px; }
+  .chip.A { background: var(--a); } .chip.B { background: var(--b); }
+  video { width: 100%; border-radius: 8px; background: #000; margin: 8px 0; }
+  .placeholder { padding: 40px 10px; text-align: center; opacity: .6; }
+  label { display: block; font-weight: 600; margin: 10px 0 4px; }
+  textarea { width: 100%; min-height: 84px; font: inherit; padding: 8px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: inherit; }
+  textarea.empty { outline: 2px solid var(--warn); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
+  .panel .muted { white-space: pre-line; }
+  .panel { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-top: 16px; }
+  @media (max-width: 900px) { body { grid-template-columns: 1fr; height: auto; } .sides { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Notes for <span id="count"></span> evaluation(s)</h1>
+  <div id="folder">
+    <div class="state" id="state"></div>
+    <button id="choose" class="primary">Choose this folder</button>
+    <button id="download">Download notes.json</button>
+    <div class="muted" id="help"></div>
+  </div>
+  <div id="list"></div>
+</aside>
+<main id="main"></main>
+<script src="data.js"></script>
+<script>
+'use strict';
+// Which policy was A or B is not in this folder. The scores are the ones given blind in the lab; only the three text
+// boxes are written here. They are kept in this browser as you type, and in notes.json in this folder once it is chosen.
+const B = window.BUNDLE || { items: [], id: 'none' };
+const KEY = `g1-notes-${B.id}`;
+const BOX = [['A', 'What did A do?'], ['B', 'What did B do?'], ['reason', 'Why this preference?']];
+const FACTORS = [['speed', 'Speed'], ['smoothness', 'Smoothness'], ['safety', 'Safety'], ['precision', 'Precision']];
+const WORDS = { A2: 'A better', A1: 'A slightly better', tie: 'Tie', B1: 'B slightly better', B2: 'B better', none: 'Nothing to compare' };
+const $ = s => document.querySelector(s);
+const canWrite = typeof window.showDirectoryPicker === 'function';
+
+let notes = {};                  // id -> {A, B, reason}
+let dir = null;                  // the chosen folder
+let sel = B.items[0] && B.items[0].id;
+let timer = null, state = '', bad = false;
+
+for (const e of B.items) notes[e.id] = { ...e.notes };
+try {
+  for (const [id, n] of Object.entries(JSON.parse(localStorage.getItem(KEY) || '{}')))
+    if (notes[id]) notes[id] = { ...notes[id], ...Object.fromEntries(Object.entries(n).filter(([, v]) => v)) };
+} catch (_) { /* nothing kept in this browser yet */ }
+
+const filled = id => BOX.filter(([k]) => (notes[id][k] || '').trim()).length;
+const doc = () => JSON.stringify({ version: 1, bundle: B.id, saved: new Date().toISOString(), notes }, null, 1);
+
+function say(text, isBad = false) { state = text; bad = isBad; $('#state').textContent = text; $('#state').className = 'state' + (isBad ? ' bad' : ''); }
+
+async function writeFolder() {
+  localStorage.setItem(KEY, JSON.stringify(notes));
+  if (!dir) { say(canWrite ? 'Kept in this browser only. Choose the folder to save notes.json into it.' : 'Kept in this browser only. Use Download notes.json and drop the file into the folder.', true); return; }
+  try {
+    const w = await (await dir.getFileHandle('notes.json', { create: true })).createWritable();
+    await w.write(doc());
+    await w.close();
+    say(`Saved to notes.json in the folder at ${new Date().toLocaleTimeString()}.`);
+  } catch (e) { say(`Could not write to the folder (${e.name}). Use Download notes.json instead.`, true); }
+}
+function later() { clearTimeout(timer); localStorage.setItem(KEY, JSON.stringify(notes)); timer = setTimeout(writeFolder, 600); }
+
+$('#choose').onclick = async () => {
+  try {
+    const d = await window.showDirectoryPicker({ mode: 'readwrite' });
+    try { await d.getFileHandle('data.js'); } catch (_) { say('That is not this folder: data.js is not in it.', true); return; }
+    dir = d;
+    try {                                                   // notes already in the folder come first
+      const old = JSON.parse(await (await (await d.getFileHandle('notes.json')).getFile()).text());
+      for (const [id, n] of Object.entries(old.notes || {}))
+        if (notes[id]) for (const [k, v] of Object.entries(n)) if (v) notes[id][k] = v;
+    } catch (_) { /* no notes.json yet */ }
+    await writeFolder();
+    render();
+  } catch (e) { if (e.name !== 'AbortError') say(`Could not open the folder (${e.name}).`, true); }
+};
+$('#download').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([doc()], { type: 'application/json' }));
+  a.download = 'notes.json';
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+if (!canWrite) {
+  $('#choose').hidden = true;
+  $('#help').textContent = 'This browser cannot save into the folder itself (in Brave the folder access may be switched off). Download notes.json now and then, and drop it into this folder.';
+} else {
+  $('#help').textContent = 'Choose the folder once; notes.json is then written there as you type. If the button does nothing in Brave, enable brave://flags/#file-system-access-api or use Download.';
+}
+
+function render() {
+  $('#count').textContent = B.items.length;
+  $('#list').replaceChildren(...B.items.map(e => {
+    const b = document.createElement('button');
+    b.className = e.id === sel ? 'on' : '';
+    const n = filled(e.id);
+    b.innerHTML = `<span class="dot${n === 3 ? ' full' : ''}"></span><b></b><div class="muted"></div>`;
+    b.querySelector('b').textContent = e.take.label || e.take.take_id;
+    b.dataset.when = new Date(e.saved_at * 1000).toLocaleString();
+    b.querySelector('.muted').textContent = `${n}/3 boxes · ${b.dataset.when}`;
+    b.onclick = () => { sel = e.id; render(); };
+    return b;
+  }));
+  const e = B.items.find(x => x.id === sel);
+  const main = $('#main');
+  if (!e) { main.textContent = 'Nothing is waiting for notes.'; return; }
+  main.replaceChildren(detail(e));
+  $('#state').textContent = state; $('#state').className = 'state' + (bad ? ' bad' : '');
+}
+
+function area(id, key, label) {
+  const wrap = document.createElement('div');
+  const ta = document.createElement('textarea');
+  ta.setAttribute('autocomplete', 'off');   // stop the browser refilling boxes from another item after Back/Forward
+  ta.value = notes[id][key] || '';
+  ta.className = ta.value.trim() ? '' : 'empty';
+  ta.oninput = () => {
+    notes[id][key] = ta.value;
+    ta.className = ta.value.trim() ? '' : 'empty';
+    const on = document.querySelector('#list button.on');
+    on.querySelector('.muted').textContent = `${filled(id)}/3 boxes · ${on.dataset.when}`;
+    on.querySelector('.dot').className = 'dot' + (filled(id) === 3 ? ' full' : '');
+    later();
+  };
+  const l = document.createElement('label'); l.textContent = label;
+  wrap.append(l, ta);
+  return wrap;
+}
+
+function detail(e) {
+  const root = document.createElement('div');
+  const head = document.createElement('div');
+  head.innerHTML = '<h2 style="margin:0"></h2><div class="muted"></div>';
+  head.querySelector('h2').textContent = e.take.label || e.take.take_id;
+  head.querySelector('.muted').textContent = [e.take.instruction, e.take.seconds ? `${e.take.seconds} s` : '', e.take.difficulty ? `difficulty ${e.take.difficulty}/10` : ''].filter(Boolean).join(' · ');
+  const videos = [];
+  const sides = document.createElement('div');
+  sides.className = 'sides';
+  for (const x of ['A', 'B']) {
+    const s = e.sides[x], side = document.createElement('div');
+    side.className = 'side';
+    side.innerHTML = `<span class="chip ${x}">Policy ${x}</span>`;
+    if (s.video) {
+      const v = document.createElement('video');
+      v.controls = true; v.muted = true; v.playsInline = true; v.preload = 'metadata'; v.src = s.video;
+      videos.push(v); side.append(v);
+    } else { const p = document.createElement('div'); p.className = 'placeholder'; p.textContent = 'No video was recorded for this run.'; side.append(p); }
+    const m = document.createElement('div');
+    m.className = 'muted';
+    m.textContent = [typeof s.success === 'boolean' ? (s.success ? 'completed the motion' : 'did not complete the motion') : '',
+      typeof s.follow === 'number' ? `followed ${s.follow}/100` : '', s.fell ? 'it fell' : 'stayed up'].filter(Boolean).join(' · ');
+    side.append(m, area(e.id, x, BOX.find(b => b[0] === x)[1]));
+    sides.append(side);
+  }
+  const bar = document.createElement('div');
+  bar.className = 'row';
+  const mk = (t, f) => { const b = document.createElement('button'); b.textContent = t; b.onclick = f; return b; };
+  const i = B.items.findIndex(x => x.id === e.id);
+  bar.append(mk('▶ Play both', () => videos.forEach(v => { v.currentTime = 0; v.play().catch(() => {}); })), mk('❚❚ Pause both', () => videos.forEach(v => v.pause())),
+    mk('← Previous', () => { if (i > 0) { sel = B.items[i - 1].id; render(); } }), mk('Next →', () => { if (i < B.items.length - 1) { sel = B.items[i + 1].id; render(); } }));
+  const scores = document.createElement('div');
+  scores.className = 'panel';
+  const lines = FACTORS.map(([f, name]) => `${name}: ${WORDS[e.factors[f]] || '–'}`);
+  lines.push(`Overall: ${e.preference === 'tie' ? 'Tie' : `Policy ${e.preference}`}`);
+  scores.innerHTML = '<b>Your scores (given blind in the lab)</b><div class="muted"></div>';
+  scores.querySelector('.muted').innerText = lines.join('\n');
+  scores.append(area(e.id, 'reason', BOX[2][1]));
+  root.append(head, bar, sides, scores);
+  return root;
+}
+
+say(B.items.length ? 'Not saved to a folder yet.' : '', false);
+render();
+</script>
+</body>
+</html>

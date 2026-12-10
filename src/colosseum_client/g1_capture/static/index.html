@@ -19,6 +19,7 @@
       <button data-tab="review">Review</button>
       <button data-tab="library">Library</button>
       <button data-tab="rollout">Rollout</button>
+      <button data-tab="unfinished" class="plain">Unfinished<span id="un-badge"></span></button>
       <button data-tab="evaluations" class="plain">Evaluations</button>
       <button data-tab="leaderboard" class="plain">Leaderboard</button>
     </nav>
@@ -31,6 +32,7 @@
   <div class="hero hero-review"><div class="eyebrow">Step three · review</div><h1>Keep the <em>good</em> ones.</h1><p>Watch each take next to its G1 preview and give it a verdict.</p></div>
   <div class="hero hero-library"><div class="eyebrow">Step four · library</div><h1>Everything <em>recorded</em>.</h1><p>All captures on this station and where each one stands.</p></div>
   <div class="hero hero-rollout"><div class="eyebrow">Step five · rollout</div><h1>Which one moves <em>better</em>?</h1><p>Watch the motion, run Policy A then Policy B in the simulator, score both, then see who was who.</p></div>
+  <div class="hero hero-unfinished"><div class="eyebrow">Results · waiting for notes</div><h1>Scored, <em>not yet described</em>.</h1><p>Evaluations with an empty text box. They are not counted until all three boxes are filled.</p></div>
   <div class="hero hero-evaluations"><div class="eyebrow">Results · head to head</div><h1>Every <em>evaluation</em>.</h1><p>What was compared, what was picked and why. Saved evaluations only.</p></div>
   <div class="hero hero-leaderboard"><div class="eyebrow">Results · leaderboard</div><h1>Who <em>wins</em> how often.</h1><p>Wins, ties and losses of each policy on this G1.</p></div>
   <section id="tab-preflight"></section>
@@ -38,6 +40,7 @@
   <section id="tab-review"></section>
   <section id="tab-library"></section>
   <section id="tab-rollout"><div id="ro-banners"></div><div id="ro-wrap"><div id="ro-body"></div><aside id="ro-dock"></aside></div></section>
+  <section id="tab-unfinished"></section>
   <section id="tab-evaluations"></section>
   <section id="tab-leaderboard"></section>
 </main>
@@ -46,6 +49,7 @@
 <script src="/static/view3d.js"></script>
 <script src="/static/rollout.js"></script>
 <script src="/static/results.js"></script>
+<script src="/static/unfinished.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from colosseum_client.g1_capture.router import create_router
-from colosseum_client.g1_capture.router_client import FILES, SENT, RouterLink
+from colosseum_client.g1_capture.router_client import FILES, SENT, ColosseumLink, RouterLink
 from colosseum_client.g1_capture.rollout import Rollout
 
 from test_rollout import TAKE, Fake, make, reaches, run_side, wait_for
@@ -227,3 +227,150 @@ def test_a_wrong_or_unknown_file_is_not_kept(api, tmp_path):
     assert api.head(f'/g1/files/{sha}').status_code == 404 and not list((tmp_path / 'router/blobs').iterdir())
     assert api.put('/g1/files/..%2Fx', content=b'x').status_code in (400, 404)
     assert api.post('/g1/eval/r1/files', json={'files': [{'name': 'n', 'size': 5, 'sha256': sha}]}).status_code == 425
+
+
+# ---------------------------------------------------------------- the routes of the real client API
+
+TOKEN, INST = 'tok-test', 'National University of Singapore'
+AUTH = {'Authorization': f'Bearer {TOKEN}', 'X-Colosseum-Institution': 'National%20University%20of%20Singapore'}
+
+
+def next_body(rid='r0', **kw):
+    return {'robot_id': 'g1', 'track': 'open', 'instruction': 'wave the right hand', 'scene': 'lab', 'evaluator': 'E. Valuator',
+            'institution': INST, 'country': 'SG', 'test': True, 'cameras': ['rollout_view'],
+            'x_g1': {'rollout_id': rid, **GROUP, 'take': {'capture_id': 'c1', 'take_id': 't1'}, 'controllers': KEYS}, **kw}
+
+
+RESULT = {'outcomes': {'A': {'success': True, 'partial_success': 0.8}, 'B': {'success': False, 'partial_success': 0.1}},
+          'preference': 'A', 'feedback': 'Policy A feedback: ok; Policy B feedback: fell; Comparison: A'}
+
+
+@pytest.fixture
+def real(tmp_path):
+    return TestClient(create_router(tmp_path / 'router', token=TOKEN, institution=INST))
+
+
+def test_the_real_api_needs_the_token_and_its_institution(real):
+    assert real.get('/api/health').status_code == 200                       # health needs no token, as in the real API
+    assert real.post('/api/eval/next', json=next_body()).status_code == 401
+    wrong = {**AUTH, 'X-Colosseum-Institution': 'Elsewhere'}
+    assert real.post('/api/eval/next', json=next_body(), headers=wrong).status_code == 403
+    bad = {**AUTH, 'Authorization': 'Bearer nope'}
+    assert real.post('/api/eval/next', json=next_body(), headers=bad).status_code == 401
+    assert real.post('/api/eval/next', json=next_body(), headers=AUTH).status_code == 200
+    assert real.post('/api/eval/next', json=next_body(), headers={**AUTH, 'Origin': 'http://evil.example'}).status_code == 403
+
+
+def test_assignment_result_abort_and_reset_follow_the_real_shapes(real):
+    a = real.post('/api/eval/next', json=next_body(), headers=AUTH).json()
+    assert a['track'] == 'open' and a['state'] == 'pending' and a['test'] is True
+    assert a['task'] == {'instruction': 'wave the right hand', 'cameras': ['rollout_view'], 'max_steps': None}
+    assert [r['side'] for r in a['runs']] == ['A', 'B'] and set(a['x_g1']) == {'A', 'B'}
+    assert real.post('/api/eval/next', json=next_body(), headers=AUTH).json()['x_g1'] == a['x_g1']   # a lost reply asks again
+    got = real.get('/api/eval/assignments/r0', headers=AUTH).json()
+    assert got['id'] == 'r0' and 'x_g1' not in got                             # an open evaluation stays blind
+    for bad in ({**RESULT, 'preference': 'C'}, {**RESULT, 'outcomes': {'A': RESULT['outcomes']['A']}},
+                {**RESULT, 'outcomes': {x: {'success': True, 'partial_success': 2} for x in 'AB'}}):
+        assert real.post('/api/eval/assignments/r0/result', json=bad, headers=AUTH).status_code == 400
+    assert real.post('/api/eval/assignments/r0/result', json=RESULT, headers=AUTH).json() == {'state': 'completed'}
+    assert real.post('/api/eval/assignments/r0/result', json=RESULT, headers=AUTH).status_code == 200      # same again
+    assert real.post('/api/eval/assignments/r0/result', json={**RESULT, 'preference': 'B'}, headers=AUTH).status_code == 409
+    assert real.get('/api/eval/assignments/r0', headers=AUTH).json()['state'] == 'completed'
+    assert real.post('/api/eval/assignments/nope/result', json=RESULT, headers=AUTH).status_code == 404
+    real.post('/api/eval/next', json=next_body('r1'), headers=AUTH)
+    assert real.post('/api/eval/assignments/r1/abort', json={'reason': 'x'}, headers=AUTH).json() == {'state': 'aborted'}
+    real.post('/api/eval/next', json=next_body('r2'), headers=AUTH)
+    assert real.post('/api/eval/reset', headers=AUTH).json() == {'discarded': True}
+    assert real.get('/g1/status').json() == {'evaluations': {'done': 1, 'aborted': 2}}
+
+
+def test_the_real_api_refuses_what_the_real_client_would_not_send(real):
+    for key, value in (('robot_id', 'yam'), ('track', 'fine-tuning'), ('instruction', ' '), ('evaluator', ''), ('cameras', [])):
+        assert real.post('/api/eval/next', json=next_body(**{key: value}), headers=AUTH).status_code == 400
+    plain = next_body()
+    del plain['x_g1']
+    assert real.post('/api/eval/next', json=plain, headers=AUTH).status_code == 409     # no policies of its own
+
+
+def colosseum_station(tmp_path, monkeypatch, api, **kw):
+    link = ColosseumLink('http://testserver', TOKEN, INST, 'E. Valuator', http=api, retry_s=0.05, **kw)
+    r = station(tmp_path, monkeypatch, link)
+    wave = {**TAKE, 'instruction': 'wave the right hand'}
+    monkeypatch.setattr(Rollout, 'takes', lambda self, *a: [dict(wave)])
+    return r, link
+
+
+def test_station_in_real_mode_sends_only_the_standard_result(tmp_path, monkeypatch):
+    api = TestClient(create_router(tmp_path / 'router'), headers=AUTH)
+    r, link = colosseum_station(tmp_path, monkeypatch, api)
+    seen = []
+    orig = link.http.post
+    link.http.post = lambda url, **kw: (seen.append((url, kw.get('json'))), orig(url, **kw))[1]
+    link.take_now = lambda cid, tid: {'instruction': 'wave the right hand', 'difficulty': 7}   # rated 7 after the run began
+    try:
+        r.new(TAKE['capture_id'], TAKE['take_id'], 'tester')
+        assert r.s['assigned_by'] == 'router'
+        asked = next(b for u, b in seen if u == '/api/eval/next')
+        assert (asked['robot_id'], asked['track'], asked['instruction'], asked['evaluator'], asked['institution'],
+                asked['country'], asked['cameras'], asked['test'], asked['scene']) == (
+            'g1', 'open', 'wave the right hand', 'E. Valuator', INST, 'SG', ['rollout_view'], True, link.scene)
+        root = finish(r)
+        wait_for(lambda: (root / SENT).exists())
+        sent = next(b for u, b in seen if u.endswith('/result'))
+        assert set(sent) == {'outcomes', 'preference', 'feedback', 'x_g1'}
+        assert sent['outcomes'] == {x: {'success': True, 'partial_success': 0.5} for x in 'AB'} and sent['preference'] == 'tie'
+        assert sent['feedback'].startswith('Policy A feedback: ') and '; Policy B feedback: ' in sent['feedback'] \
+            and sent['feedback'].endswith('Comparison: ')
+        assert sent['x_g1']['difficulty'] == 7                                         # the rating as it is when it is sent
+        for private in ('fell', 'factors', 'follow'):
+            assert private not in json.dumps({k: v for k, v in sent.items() if k != 'x_g1'})
+        doc = json.loads((tmp_path / 'router/evaluations' / f'{r.s["id"]}.json').read_text())
+        assert doc['state'] == 'done' and 'result' not in doc and doc['api_result']['preference'] == 'tie'
+        wait_for(lambda: (root / FILES).exists())                                   # files go the same way as before
+        assert json.loads((root / FILES).read_text())['ok']
+    finally:
+        r.shutdown()
+
+
+def test_real_mode_waits_for_an_instruction_and_does_not_send_dry_runs(tmp_path, monkeypatch):
+    api = TestClient(create_router(tmp_path / 'router'), headers=AUTH)
+    r, link = colosseum_station(tmp_path, monkeypatch, api)
+    link.take_now = lambda cid, tid: {'instruction': '', 'difficulty': 4}
+    try:
+        r.new(TAKE['capture_id'], TAKE['take_id'], 'tester')
+        root = finish(r)
+        assert link.send_pending(r.store.root / 'rollouts') == 1 and not (root / SENT).exists()   # asks again later
+        link.take_now = lambda cid, tid: {'instruction': 'wave', 'difficulty': 4}                 # filled in meanwhile
+        link.send_pending(r.store.root / 'rollouts')
+        wait_for(lambda: (root / SENT).exists() or link.send_pending(r.store.root / 'rollouts') == 0)   # the station's own sender may race this call
+        assert json.loads((root / SENT).read_text())['ok']
+        assert api.get('/g1/status').json() == {'evaluations': {'done': 1}}
+    finally:
+        r.shutdown()
+
+
+def test_real_mode_a_station_pick_is_recorded_as_such_and_a_discard_is_reported(tmp_path, monkeypatch):
+    api = TestClient(create_router(tmp_path / 'router'), headers=AUTH)
+    def down(request):
+        raise httpx.ConnectError('down')
+    dead = httpx.Client(base_url='http://testserver', transport=httpx.MockTransport(down))
+    r, link = colosseum_station(tmp_path, monkeypatch, dead)
+    link.take_now = lambda cid, tid: {'instruction': 'wave', 'difficulty': 4}
+    try:
+        r.new(TAKE['capture_id'], TAKE['take_id'], 'tester')
+        assert r.s['assigned_by'] == 'station'
+        root = finish(r)
+        link.http = api                                                            # the router comes back
+        assert link.send_pending(r.store.root / 'rollouts') == 0
+        doc = json.loads((tmp_path / 'router/evaluations' / f'{r.s["id"]}.json').read_text())
+        assert doc['state'] == 'done' and doc['assigned_by'] == 'station'
+        assert doc['controllers'] == [r.s['map'][x].key for x in 'AB']
+    finally:
+        r.shutdown()
+    r2, link2 = colosseum_station(tmp_path / 's2', monkeypatch, api)
+    try:
+        r2.new(TAKE['capture_id'], TAKE['take_id'], 'tester')
+        r2.discard()
+        wait_for(lambda: api.get('/g1/status').json()['evaluations'].get('aborted') == 1)
+    finally:
+        r2.shutdown()

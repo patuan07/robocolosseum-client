@@ -31,7 +31,7 @@ def test_only_saved_real_comparisons_are_listed_newest_first(tmp_path):
     open_one.mkdir()
     (open_one / 'session.json').write_text('{"controllers": {"A": "x", "B": "y"}}')
     found = evaluations(tmp_path)
-    assert [(r['saved_at'], r['place']) for r in found] == [(2.0, 'sim'), (1.0, 'real')]
+    assert [r['saved_at'] for r in found] == [1.0]          # a simulator run is not listed
     assert '/private' not in json.dumps(found)
 
 
@@ -78,8 +78,7 @@ def test_videos_are_served_only_for_saved_evaluations(tmp_path):
     assert client.get(f'/api/results/{open_one.name}/video/A').status_code == 404
     body = client.get('/api/results').json()
     assert body['evaluations'][0]['sides']['A']['video'] is True
-    assert [r['controller'] for r in body['leaderboard']['real']] == ['x', 'y']
-    assert body['leaderboard']['sim'] == []
+    assert [r['controller'] for r in body['leaderboard']] == ['x', 'y']
 
 
 def test_the_label_follows_the_take(tmp_path):
@@ -126,7 +125,7 @@ def test_scores_can_be_edited_and_the_earlier_values_are_kept(tmp_path):
     assert now['sides']['A']['controller'] == 'x' and now['saved_at'] == first['saved_at']
     listed = client.get('/api/results').json()
     assert len(listed['evaluations'][0]['edits']) == 2
-    assert listed['leaderboard']['real'][0]['controller'] == 'y'
+    assert listed['leaderboard'][0]['controller'] == 'y'
 
     open_one = tmp_path / '20260101-000002-abcd'
     open_one.mkdir()

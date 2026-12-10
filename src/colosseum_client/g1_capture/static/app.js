@@ -110,6 +110,7 @@ function showTab(name) {
   if (name === 'library') loadLibrary();
   if (name === 'rollout') roShow();
   if (name === 'evaluations' || name === 'leaderboard') evLoad(name);
+  if (name === 'unfinished') unLoad();
   roStopButton();
 }
 

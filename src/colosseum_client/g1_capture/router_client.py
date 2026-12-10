@@ -12,6 +12,7 @@ import logging
 import threading
 from pathlib import Path
 from typing import Callable
+from urllib.parse import quote
 
 import httpx
 
@@ -24,6 +25,10 @@ FILES = 'router_files.json'
 CAPTURE_FILES = ('capture.json', 'takes.json', 'approved.json', 'events.jsonl', 'source.*')
 CHUNK = 1 << 20
 RETRY_S = 30.0
+
+
+class Waiting(Exception):
+    """The result cannot be sent yet (for example, its take has no instruction), but may be later."""
 
 
 class Paused(Exception):
@@ -46,11 +51,12 @@ def evaluation_files(folder: Path, result: dict) -> list[tuple[str, Path]]:
 
 
 class RouterLink:
-    def __init__(self, url: str, http: httpx.Client | None = None, retry_s: float = RETRY_S):
+    def __init__(self, url: str, http: httpx.Client | None = None, retry_s: float = RETRY_S,
+                 headers: dict | None = None):
         self.url, self.retry_s = url.rstrip('/'), retry_s
         # trust_env=False: a proxy from the environment must not see a loopback call
-        self.http = http or httpx.Client(base_url=self.url, timeout=3.0, trust_env=False)
-        self.bulk = http or httpx.Client(base_url=self.url, timeout=60.0, trust_env=False)   # file uploads
+        self.http = http or httpx.Client(base_url=self.url, timeout=3.0, trust_env=False, headers=headers)
+        self.bulk = http or httpx.Client(base_url=self.url, timeout=60.0, trust_env=False, headers=headers)   # file uploads
         self.busy: Callable[[], bool] = lambda: False
         self.wake, self.quit = threading.Event(), threading.Event()
         self.thread: threading.Thread | None = None
@@ -77,6 +83,9 @@ class RouterLink:
                 log.warning('router: could not report discarded evaluation %s (%s)', rid, type(e).__name__)
         threading.Thread(target=send, daemon=True).start()
 
+    def _post_result(self, result: dict) -> httpx.Response:
+        return self.http.post(f'/g1/eval/{result["rollout_id"]}/result', json={**result['router_group'], 'result': result})
+
     def send_pending(self, rollouts: Path) -> int:
         """Send every result the router does not have yet. Returns how many are still waiting."""
         waiting = 0
@@ -88,15 +97,17 @@ class RouterLink:
                 result = json.loads(path.read_text())
                 if 'assigned_by' not in result:
                     continue                              # made without a router
-                r = self.http.post(f'/g1/eval/{result["rollout_id"]}/result',
-                                   json={**result['router_group'], 'result': result})
-                if r.status_code in (400, 409):           # will not get better by retrying
+                r = self._post_result(result)
+                if r is None:                             # not for the router (a dry run)
+                    _write_json(mark, {'ok': False, 'skipped': 'not sent'})
+                    continue
+                if r.status_code in (400, 409, 422):      # will not get better by retrying
                     log.error('router refused result %s: %s', result['rollout_id'], r.text)
                     _write_json(mark, {'ok': False, 'status': r.status_code, 'detail': r.text})
                     continue
                 r.raise_for_status()
                 _write_json(mark, {'ok': True, 'url': self.url})
-            except (httpx.HTTPError, OSError, ValueError, KeyError) as e:
+            except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, Waiting) as e:
                 log.warning('router: result %s not sent yet (%s)', path.parent.name, type(e).__name__)
                 waiting += 1
         return waiting
@@ -171,3 +182,81 @@ class RouterLink:
         self.wake.set()
         if self.thread:
             self.thread.join(5)
+
+
+class ColosseumLink(RouterLink):
+    """The same, speaking the real client API (/api/eval/...) instead of /g1/...: what docs/g1-vs-robocolosseum.md calls
+    "what the real Router would be sent". Files and GEM-X jobs still use the /g1 routes, which are our own.
+
+    Sent: robot g1, the Open track, the take's instruction (as it is when the result is sent), one constant scene, the
+    evaluator, the institution and country of the client token, the one camera role `rollout_view`, and `test` (true for
+    anything but a real G1). The result is the standard one: success and partial success per side, the preference, and
+    one feedback text. Everything else stays in result.json here. The take's difficulty (1 to 10) is read from the take
+    when the result is sent, so a rating changed later applies to evaluations sent after that. Our extra `x_g1` key
+    carries what the real Router has no place for (see router.py); remove it where the real Router is the target."""
+
+    ROBOT, TRACK, CAMERAS = 'g1', 'open', ['rollout_view']
+
+    def __init__(self, url: str, token: str, institution: str, evaluator: str, country: str = 'SG',
+                 scene: str = 'Unitree G1 whole-body tracking of a reference motion', http: httpx.Client | None = None,
+                 retry_s: float = RETRY_S, take_now: Callable[[str, str], dict | None] = lambda cid, tid: None):
+        super().__init__(url, http, retry_s, headers={'Authorization': f'Bearer {token}',
+                                                      'X-Colosseum-Institution': quote(institution.strip(), safe='')})
+        self.institution, self.evaluator, self.country, self.scene = institution.strip(), evaluator.strip(), country, scene
+        self.take_now = take_now                       # (capture_id, take_id) -> the take as it is now
+
+    def _request(self, mode: str, instruction: str) -> dict:
+        return {'robot_id': self.ROBOT, 'track': self.TRACK, 'instruction': instruction.strip(), 'scene': self.scene,
+                'evaluator': self.evaluator, 'institution': self.institution, 'country': self.country,
+                'inference_mode': 'local', 'test': mode != 'real', 'recording': False, 'cameras': self.CAMERAS}
+
+    def assign(self, request: dict) -> tuple[str, str] | None:
+        try:
+            body = {**self._request(request['mode'], request.get('instruction') or ''),
+                    'x_g1': {k: request[k] for k in ('rollout_id', 'campaign', 'mode', 'input', 'take', 'controllers')}}
+            r = self.http.post('/api/eval/next', json=body)
+            r.raise_for_status()
+            a, b = r.json()['x_g1']['A'], r.json()['x_g1']['B']
+            if a == b or not {a, b} <= set(request['controllers']):
+                raise ValueError('the router answered with controllers that were not offered')
+            return a, b
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+            log.warning('router: no assignment (%s); the station picks the pair itself', type(e).__name__)
+            return None
+
+    def abort(self, rid: str) -> None:
+        def send():
+            try:
+                self.http.post(f'/api/eval/assignments/{rid}/abort', json={'reason': 'discarded by the operator'}
+                               ).raise_for_status()
+            except httpx.HTTPError as e:
+                log.warning('router: could not report discarded evaluation %s (%s)', rid, type(e).__name__)
+        threading.Thread(target=send, daemon=True).start()
+
+    def payload(self, result: dict) -> dict:
+        """The standard result, from our scores. Raises KeyError or TypeError for a result that has no such scores."""
+        sides = result['sides']
+        feedback = (f'Policy A feedback: {sides["A"].get("observations") or ""}; '
+                    f'Policy B feedback: {sides["B"].get("observations") or ""}; '
+                    f'Comparison: {result.get("reason") or ""}')
+        return {'outcomes': {x: {'success': bool(sides[x]['success']), 'partial_success': sides[x]['follow'] / 100}
+                             for x in 'AB'},
+                'preference': result['preference'], 'feedback': feedback}
+
+    def _post_result(self, result: dict):
+        if result.get('dry_run'):
+            return None                                 # one controller against itself: nothing to compare
+        take = self.take_now(result['take']['capture_id'], result['take']['take_id']) or result['take']
+        instruction = (take.get('instruction') or '').strip()
+        if not instruction:
+            raise Waiting('the take has no instruction')
+        try:
+            body = self.payload(result)
+        except (KeyError, TypeError):
+            return httpx.Response(400, text='this result has no success or follow score to send')
+        mode = result['router_group']['mode']
+        body['x_g1'] = {'difficulty': take.get('difficulty'), 'controllers': [result['sides'][x]['controller'] for x in 'AB'],
+                        'assigned_by': result['assigned_by'], 'take': {k: result['take'][k] for k in ('capture_id', 'take_id')},
+                        **{k: result['router_group'][k] for k in ('campaign', 'mode', 'input')},
+                        'request': self._request(mode, instruction)}
+        return self.http.post(f'/api/eval/assignments/{result["rollout_id"]}/result', json=body)

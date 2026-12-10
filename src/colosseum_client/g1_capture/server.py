@@ -35,8 +35,9 @@ from .pico import (DEFAULT_GEMX_PYTHON, DEFAULT_PREVIEW, DEFAULT_PYTHON, DEFAULT
                    SONIC, PicoSession, Voice)
 from .robot import robot_controllers
 from .results import add_result_routes
+from .unfinished import add_unfinished_routes
 from .rollout import Rollout
-from .router_client import RouterLink
+from .router_client import ColosseumLink, RouterLink
 from .store import CATEGORIES, DIFFICULTY_SCALE, TAKE_EDITABLE, Store, difficulty
 
 log = logging.getLogger('g1_capture')
@@ -630,6 +631,7 @@ def create_app(store: Store, pico: PicoSession, gemx: GemxQueue, preview_python:
     if rollout is not None:
         add_rollout_routes(app, rollout, operator)
     add_result_routes(app, store.root / 'rollouts', operator)
+    add_unfinished_routes(app, store.root, operator)
 
     app.mount('/static', StaticFiles(directory=STATIC), name='static')
     return app
@@ -661,6 +663,13 @@ def main() -> None:
                    help='Rollout tab uses MOCK controllers (no robot, no simulator): UI development only')
     p.add_argument('--router', default='', metavar='URL',
                    help='a router picks the A/B pair and keeps results (see g1_capture/router.py); default: all local')
+    p.add_argument('--router-api', choices=('g1', 'colosseum'), default='g1',
+                   help="'colosseum': talk to --router with the routes of the real client API (/api/eval/...) and send "
+                        'what the real Router takes (docs/g1-vs-robocolosseum.md); default: our own /g1 routes')
+    p.add_argument('--client-token-env', default='COLOSSEUM_CLIENT_TOKEN', metavar='NAME',
+                   help="--router-api colosseum: environment variable that holds the client token")
+    p.add_argument('--evaluator', default='', help='--router-api colosseum: name sent as the evaluator')
+    p.add_argument('--country', default='SG', help='--router-api colosseum: two-letter country code')
     p.add_argument('--recover', default='', metavar='ID',
                    help='reopen this unsaved evaluation (both runs over) so that it can be scored and saved')
     p.add_argument('--gemx-remote', action='store_true',
@@ -672,6 +681,13 @@ def main() -> None:
     a = p.parse_args()
     if a.gemx_remote and not a.router:
         p.error('--gemx-remote needs --router')
+    if a.router_api == 'colosseum':
+        if not (a.router and a.institution.strip() and a.evaluator.strip()):
+            p.error('--router-api colosseum needs --router, --institution and --evaluator')
+        if not os.environ.get(a.client_token_env):
+            p.error(f'--router-api colosseum: ${a.client_token_env} is not set')
+        if len(a.country.strip()) != 2:
+            p.error('--country is a two-letter code')
     logging.basicConfig(level=logging.INFO)
     store = Store(a.data, campaign=a.campaign, versions=collect_versions())
     pico = PicoSession(store, python=a.teleop_python, worker=a.pico_worker, voice=Voice(enabled=not a.no_voice))
@@ -682,7 +698,9 @@ def main() -> None:
     controllers = (mock_controllers() if a.mock_rollout else
                    robot_controllers(sim=a.robot_sim) if a.real_robot or a.robot_sim else real_controllers())
     camera = Camera(a.camera) if (a.real_robot or a.robot_sim) and not a.no_camera else None
-    rollout = Rollout(store, controllers, clips=clips, router=RouterLink(a.router) if a.router else None,
+    link = (ColosseumLink(a.router, os.environ[a.client_token_env], a.institution, a.evaluator, a.country.strip().upper())
+            if a.router_api == 'colosseum' else RouterLink(a.router) if a.router else None)
+    rollout = Rollout(store, controllers, clips=clips, router=link,
                       camera=camera, institution=a.institution.strip(), scene=a.scene.strip())
     if a.recover:
         rollout.recover(a.recover)

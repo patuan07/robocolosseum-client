@@ -214,6 +214,7 @@ async function roSubmitAndNext(body) {
   const saved = await api('POST', '/api/rollout/score', body);
   const s = saved.session;
   RO.last = { id: s.id, reveal: s.reveal };
+  unSavedNotice(s);
   try {
     const j = await api('GET', '/api/rollout/setup');
     const take = j.takes.find(t => !t.why && j.suggested && t.capture_id === j.suggested[0] && t.take_id === j.suggested[1]);
@@ -615,7 +616,8 @@ function roBuildReveal(s) {
   return [el('div', { class: 'sides' }, card('A'), card('B')),
     el('div', { class: 'panel center' }, el('h3', {}, 'Evaluation saved'),
       RO.last && RO.last.id === s.id && RO.last.why ? el('div', { class: 'notice warn' }, RO.last.why) : null,
-      el('div', { class: 'muted' }, `<data>/rollouts/${s.id}/result.json`),
+      s.unfinished ? el('div', { class: 'notice warn' }, unWhy(s.unfinished)) : null,
+      el('div', { class: 'muted' }, `<data>/${s.unfinished ? 'unfinished' : 'rollouts'}/${s.id}/result.json`),
       el('button', { class: 'primary big', onclick: () => { RO.dismissed = s.id; RO.choice = null; RO.last = null; roShow(); } }, 'Next evaluation'))];
 }
 

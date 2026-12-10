@@ -532,6 +532,18 @@ def test_setup_suggests_the_least_evaluated_take(tmp_path, monkeypatch):
     assert [t['evaluations'] for t in setup['takes']] == [1, 0]
 
 
+def test_an_evaluation_not_yet_moved_to_unfinished_already_counts(tmp_path, monkeypatch):
+    """Submit and load next asks for the next take at once; the save with an empty box moves the folder a moment later."""
+    ro = make(tmp_path, monkeypatch)
+    other = dict(TAKE, take_id='t002')
+    monkeypatch.setattr(Rollout, 'takes', lambda self, *a: [dict(TAKE), dict(other)])
+    waiting = ro.store.root / 'rollouts' / 'one'
+    waiting.mkdir(parents=True)
+    (waiting / 'result.pending.json').write_text(json.dumps({'take': TAKE, 'mock': ro.mock}))
+    setup = ro.setup()
+    assert setup['suggested'] == [TAKE['capture_id'], 't002'] and [t['evaluations'] for t in setup['takes']] == [1, 0]
+
+
 def test_phase_comes_from_the_position_in_the_clip_not_the_clock(tmp_path):
     ro = Rollout(Store(tmp_path, versions={}), [])
     ro.s = {'lead_s': 4.5, 'take': {'seconds': 4.6}}

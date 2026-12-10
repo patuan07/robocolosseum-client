@@ -3,8 +3,10 @@
     python -m colosseum_client.g1_capture.router --data ~/g1_router
     python -m colosseum_client.g1_capture.server ... --router http://127.0.0.1:8790
 
-This is NOT the RoboColosseum Router and does not speak its API. It has no authentication and listens on loopback only.
-It never talks to a robot and never sends joint values.
+This is NOT the RoboColosseum Router. Its own routes (/g1/...) have no authentication; it also answers the routes of the
+real client API (/api/eval/..., the same Bearer token and X-Colosseum-Institution header) for the Open track and G1, so
+that a station started with --router-api colosseum sends what the real Router would be sent (docs/g1-vs-robocolosseum.md).
+It listens on loopback only. It never talks to a robot and never sends joint values.
 
 <data>/evaluations/<rollout id>.json holds one evaluation: the assignment, the result, then the list of its files. The
 id is the station's rollout id. <data>/blobs/<sha256> holds the file contents: a take used by many evaluations is stored
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import itertools
 import json
 import os
@@ -24,6 +27,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -36,6 +40,23 @@ MAX_FILE = 4 << 30
 LEASE_S = 60.0             # a running job without a heartbeat for this long goes back in the queue
 MAX_CLAIMS = 2
 GROUP = ('campaign', 'mode', 'input')        # evaluations are only balanced against others that agree on these
+PREFERENCES = ('A', 'B', 'tie')
+API_STATE = {'open': 'pending', 'held': 'pending', 'done': 'completed', 'aborted': 'aborted'}
+
+
+def api_outcomes(body: dict) -> dict:
+    """The result as the real client sends it: {outcomes: {A, B: {success, partial_success}}, preference, feedback}."""
+    try:
+        outcomes = {x: {'success': body['outcomes'][x]['success'], 'partial_success': body['outcomes'][x]['partial_success']}
+                    for x in 'AB'}
+        ok = (all(type(o['success']) is bool and type(o['partial_success']) in (int, float)
+                  and 0 <= o['partial_success'] <= 1 for o in outcomes.values())
+              and body['preference'] in PREFERENCES and isinstance(body.get('feedback', ''), str))
+    except (KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise HTTPException(400, 'need outcomes for A and B (success, partial_success 0 to 1), preference and feedback')
+    return {'outcomes': outcomes, 'preference': body['preference'], 'feedback': body.get('feedback', '')}
 
 
 class Records:
@@ -135,7 +156,10 @@ class Jobs:
         return job
 
 
-def create_router(root: Path, lease_s: float = LEASE_S) -> FastAPI:
+def create_router(root: Path, lease_s: float = LEASE_S, token: str | None = None,
+                  institution: str | None = None) -> FastAPI:
+    """With a token, the /api/ routes need `Authorization: Bearer <token>`; with an institution, the header
+    X-Colosseum-Institution must name it (as the real Router binds an institution to each client token)."""
     app = FastAPI(title='G1 stand-in router')
     records = Records(root)
     jobs = Jobs(root, lease_s)
@@ -145,7 +169,133 @@ def create_router(root: Path, lease_s: float = LEASE_S) -> FastAPI:
         """Only the station calls this. A web page that is open on this PC must not be able to."""
         if request.headers.get('origin') is not None or request.url.hostname not in ('127.0.0.1', 'localhost', 'testserver'):
             return JSONResponse({'detail': 'not for browsers'}, status_code=403)
+        if request.url.path.startswith('/api/eval') and token is not None:
+            if not hmac.compare_digest(request.headers.get('authorization', ''), f'Bearer {token}'):
+                return JSONResponse({'detail': 'bad or missing client token'}, status_code=401)
+            if institution is not None and unquote(request.headers.get('x-colosseum-institution', '')) != institution:
+                return JSONResponse({'detail': 'the institution does not match the token'}, status_code=403)
         return await call_next(request)
+
+    # ---- the routes of the real client API (Open track). Dataset and video upload routes are not built.
+
+    def assignment(doc: dict) -> dict:
+        req = doc['api']
+        done = doc['state'] == 'done'
+        return {'id': doc['rollout_id'], 'track': 'open', 'state': API_STATE[doc['state']], 'test': req['test'],
+                'recording': False, 'inference_mode': 'local', 'scene': req['scene'], 'country': req['country'],
+                'task': {'instruction': req['instruction'], 'cameras': req['cameras'], 'max_steps': None},
+                'runs': [{'id': f'{doc["rollout_id"]}-{x}', 'side': x, 'state': 'finished' if done else 'assigned'}
+                         for x in 'AB']}
+
+    def api_doc(rid: str) -> dict:
+        doc = records.get(rid)
+        if doc is None or doc.get('api') is None:
+            raise HTTPException(404, 'no such assignment')
+        return doc
+
+    @app.get('/api/health')
+    def api_health():
+        return {'ok': True}
+
+    @app.post('/api/eval/reset')
+    def api_reset():
+        """Closes what is still open, as the real Router does for a client that starts afresh. The station never calls
+        this: an evaluation that is waiting for its text (unfinished) is also still `open` here."""
+        discarded = 0
+        with records.lock:
+            for doc in records.all():
+                if doc.get('api') is not None and doc['state'] == 'open':
+                    doc['state'] = 'aborted'
+                    records.put(doc)
+                    discarded += 1
+        return {'discarded': bool(discarded)}
+
+    @app.post('/api/eval/next')
+    def api_next(body: dict = Body(...)):
+        """Needs `x_g1` (our extension): the controllers on offer and the station's evaluation id. The real Router has
+        its own registered policies; this one has no registry."""
+        try:
+            req = {'instruction': str(body['instruction']).strip(), 'scene': str(body['scene']),
+                   'evaluator': str(body['evaluator']).strip(), 'institution': str(body['institution']).strip(),
+                   'country': str(body.get('country') or '').upper(), 'test': bool(body.get('test', False)),
+                   'cameras': [str(c) for c in body['cameras']]}
+            ok = (body['robot_id'] == 'g1' and body['track'] == 'open' and req['instruction'] and req['evaluator']
+                  and req['institution'] and req['cameras'])
+        except (KeyError, TypeError):
+            ok = False
+        if not ok:
+            raise HTTPException(400, 'need robot_id g1, track open, instruction, scene, evaluator, institution, cameras')
+        ext = body.get('x_g1')
+        try:
+            rid, pool = str(ext['rollout_id']), sorted({str(k) for k in ext['controllers']})
+            group = {k: str(ext[k]) for k in GROUP}
+            take = [str(ext['take']['capture_id']), str(ext['take']['take_id'])]
+        except (KeyError, TypeError):
+            raise HTTPException(409, 'No pair available: this stand-in has no policies of its own; send x_g1')
+        if len(pool) < 2:
+            raise HTTPException(409, 'No pair available: fewer than two controllers')
+        with records.lock:
+            doc = records.get(rid)
+            if doc is None:
+                a, b = records.pick(group, take, pool)
+                doc = {'rollout_id': rid, **group, 'take': take, 'operator': req['evaluator'],
+                       'controllers': [a, b], 'assigned_by': 'router', 'assigned_at': time.time(), 'state': 'open',
+                       'api': req}
+                records.put(doc)
+            elif (doc.get('api') is None or doc['state'] not in ('open', 'held') or doc['take'] != take
+                  or not set(doc['controllers']) <= set(pool)):
+                raise HTTPException(409, 'this evaluation id was already used')
+        return {**assignment(doc), 'x_g1': dict(zip('AB', doc['controllers']))}
+
+    @app.get('/api/eval/assignments/{rid}')
+    def api_get(rid: str):
+        """Never says which controllers: an open evaluation stays blind."""
+        return assignment(api_doc(rid))
+
+    @app.post('/api/eval/assignments/{rid}/result')
+    def api_result(rid: str, body: dict = Body(...)):
+        """The standard result. `x_g1` (our extension) carries the take's difficulty and, if the station picked the pair
+        itself because this router was out of reach, which controllers ran."""
+        payload = api_outcomes(body)
+        ext = body.get('x_g1') or {}
+        with records.lock:
+            doc = records.get(rid)
+            if doc is None:
+                try:
+                    controllers = [str(k) for k in ext['controllers']]
+                    group = {k: str(ext[k]) for k in GROUP}
+                    take = [str(ext['take']['capture_id']), str(ext['take']['take_id'])]
+                    req = dict(ext['request'])
+                    assert len(controllers) == 2
+                except (KeyError, TypeError, ValueError, AssertionError):
+                    raise HTTPException(404, 'no such assignment')
+                doc = {'rollout_id': rid, **group, 'take': take, 'operator': str(req.get('evaluator') or ''),
+                       'controllers': controllers, 'assigned_by': 'station', 'api': req}
+            elif doc.get('api') is None:
+                raise HTTPException(404, 'no such assignment')
+            if doc.get('api_result') is not None:
+                if doc['api_result'] != payload:
+                    raise HTTPException(409, 'a different result is already saved')
+                return {'state': 'completed'}
+            if doc.get('state') == 'aborted':
+                raise HTTPException(409, 'this assignment was aborted')
+            ran = [str(k) for k in ext.get('controllers') or doc['controllers']]
+            if ran != doc['controllers']:
+                if ext.get('assigned_by') != 'station':      # only the station's own pick may differ from the assignment
+                    raise HTTPException(409, 'the result does not match the assignment')
+                doc.update(router_picked=doc['controllers'], controllers=ran, assigned_by='station')
+            doc.update(state='done', api_result=payload, difficulty=ext.get('difficulty'), received_at=time.time())
+            records.put(doc)
+        return {'state': 'completed'}
+
+    @app.post('/api/eval/assignments/{rid}/abort')
+    def api_abort(rid: str, body: dict = Body(default={})):
+        with records.lock:
+            doc = api_doc(rid)
+            if doc['state'] in ('open', 'held'):
+                doc.update(state='aborted', abort_reason=str(body.get('reason') or '')[:1000])
+                records.put(doc)
+        return {'state': API_STATE[doc['state']]}
 
     @app.post('/g1/eval/next')
     def next_pair(body: dict = Body(...)):
@@ -319,7 +469,7 @@ def create_router(root: Path, lease_s: float = LEASE_S) -> FastAPI:
         listed = listing(body)
         with records.lock:
             doc = records.get(rid)
-            if doc is None or doc.get('result') is None:
+            if doc is None or doc.get('result') is None and doc.get('api_result') is None:
                 raise HTTPException(425, 'the result has to come first')
             if doc.get('files', listed) != listed:
                 raise HTTPException(409, 'a different file list is already saved')
@@ -344,8 +494,14 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--data', type=Path, default=Path('~/g1_router'))
     p.add_argument('--port', type=int, default=8790)
+    p.add_argument('--client-token-env', default='', metavar='NAME',
+                   help='name of the environment variable that holds the client token; the /api/eval routes then need it')
+    p.add_argument('--institution', default='', help='the institution that token is bound to')
     a = p.parse_args()
-    app = create_router(a.data)
+    token = os.environ.get(a.client_token_env) if a.client_token_env else None
+    if a.client_token_env and not token:
+        p.error(f'${a.client_token_env} is not set')
+    app = create_router(a.data, token=token, institution=a.institution or None)
     print(f'G1 stand-in router: http://127.0.0.1:{a.port}  (data {a.data.expanduser()})')
     uvicorn.run(app, host='127.0.0.1', port=a.port, log_level='warning')
 

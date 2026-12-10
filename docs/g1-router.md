@@ -3,8 +3,10 @@
 What `--router` does and how the pieces talk to each other. Commands to start them are in
 [g1-capture-run.md](g1-capture-run.md#using-the-stand-in-router-optional).
 
-This is **not** the RoboColosseum Router and does not speak its API. It runs on the same PC, listens on `127.0.0.1` only
-and has no authentication. Moving it to a server (AWS) is not built; it is on hold until there is router access.
+This is **not** the RoboColosseum Router. Its own routes (`/g1/...`) are not the real API and have no authentication; it
+also answers the routes of the real client API (`/api/eval/...`, see
+[Real-style routes](#real-style-routes---router-api-colosseum)). It runs on the same PC and listens on `127.0.0.1` only. Moving it to a server (AWS) is not built; it is on hold until there is router access.
+How its assignments and data differ from the real one: [g1-vs-robocolosseum.md](g1-vs-robocolosseum.md).
 
 ## The pieces
 
@@ -41,6 +43,7 @@ values.
 | neither | station, at random | no | station |
 | `--router URL` | router | yes | station |
 | `--router URL --gemx-remote` | router | yes | a worker |
+| `--router URL --router-api colosseum ...` | router, through the real-style routes | the standard result, then files | station (or a worker) |
 
 `--gemx-remote` without `--router` is refused.
 
@@ -128,6 +131,43 @@ not know whether a robot run is active, so do not process takes during a SONIC o
 
 Requests with an `Origin` header or a non-loopback host name are refused, so a web page cannot call it.
 
+## Real-style routes (`--router-api colosseum`)
+
+Alongside `/g1/...` the router answers the routes the real RoboColosseum client uses, so that the station can send what
+the real Router takes (comparison: [g1-vs-robocolosseum.md](g1-vs-robocolosseum.md)). Start the router with the token
+and institution it should accept (the token is read from an environment variable, never from the command line):
+
+```bash
+COLOSSEUM_CLIENT_TOKEN=<token> python -m colosseum_client.g1_capture.router --data ~/g1_router \
+    --client-token-env COLOSSEUM_CLIENT_TOKEN --institution "<institution bound to the token>"
+COLOSSEUM_CLIENT_TOKEN=<token> python -m colosseum_client.g1_capture.server ... --router http://127.0.0.1:8790 \
+    --router-api colosseum --institution "<same>" --evaluator "<name>" [--country SG]
+```
+
+| Route | Notes |
+| --- | --- |
+| `GET /api/health` | no token needed, as in the real API |
+| `POST /api/eval/next` | Open track and `g1` only; needs a non-empty instruction, evaluator, institution and cameras. Returns the assignment (`id`, `track`, `state`, `test`, `task`, `runs`, `scene`, `country`) |
+| `GET /api/eval/assignments/{id}` | the assignment; never says which controllers (blind) |
+| `POST /api/eval/assignments/{id}/result` | `outcomes` (success, partial_success 0 to 1, for A and B), `preference`, `feedback`; the same result again is fine, a different one is 409 |
+| `POST /api/eval/assignments/{id}/abort` | with a reason |
+| `POST /api/eval/reset` | closes `open` evaluations. The station never calls it, and an evaluation waiting for its text is also `open` |
+
+All of `/api/eval/...` need `Authorization: Bearer <token>`, and `X-Colosseum-Institution` must be the institution
+(URL-encoded) once the router is started with one. Not built: tasks, run finish, dataset and video upload routes.
+
+**Our extension, `x_g1`.** The real Router has its own registered policies; this one has none. So the station adds one
+key, `x_g1`, to `next` (the evaluation id and the controllers on offer) and to the answer (which controller is A and B),
+and to the result (the take's difficulty and the controllers that ran). A real Router would not know it. Files and GEM-X
+jobs keep using the `/g1/files` and `/g1/jobs` routes.
+
+**What the station sends in this mode:** robot `g1`, Open track, the take's instruction as it is when the result is sent,
+one constant scene, the evaluator, institution and country given at start, camera role `rollout_view`, and `test`
+(true for everything except a real G1). Dry runs are not sent. A result is sent about 30 s after saving, like before,
+with the difficulty the take has at that moment: change a rating later and it applies to evaluations sent after that.
+A take without an instruction cannot be sent yet; the result waits (and is retried) until the instruction is filled in.
+Everything else (fell, factors, the three boxes as separate fields) stays in `result.json` here.
+
 ## Code
 
 All in `src/colosseum_client/g1_capture/`:
@@ -135,7 +175,7 @@ All in `src/colosseum_client/g1_capture/`:
 | File | Contents |
 | --- | --- |
 | `router.py` | the router: pair picking, records, files, job queue |
-| `router_client.py` | station side: assignment, sending results and files |
+| `router_client.py` | station side: assignment, sending results and files (`ColosseumLink`: the real-style variant) |
 | `rollout.py` | where an evaluation asks, saves and discards (and `recover`) |
 | `import_results.py` | one-off: sends results saved before the router was used |
 | `gemx_remote.py` | station side of a GEM-X job |
@@ -162,7 +202,7 @@ discarded evaluation is aborted as before.
   picked, and the station then uploads their files like any other.
 - Scores edited after the router received a result are not sent again.
 - The router keeps a second copy of the files, so it needs disk space.
-- No authentication or encryption; same PC only.
+- No encryption; same PC only. The `/g1` routes have no authentication; the `/api/eval` routes check the token only if the router was started with one.
 
 ## Not yet tested
 

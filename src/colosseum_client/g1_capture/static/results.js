@@ -2,15 +2,14 @@
 // app.js (uses its helpers, and those of rollout.js, at run time).
 'use strict';
 
-const EV = { data: null, error: '', place: 'real', pick: 'all', query: '', sel: null };
-const EV_PLACES = [['real', 'Real G1'], ['sim', 'Simulator']];
+const EV = { data: null, error: '', pick: 'all', query: '', sel: null };
 const EV_PICKS = [['all', 'All'], ['A', 'Picked A'], ['B', 'Picked B'], ['tie', 'Ties']];
 const EV_FACTOR = { A2: 'A better', A1: 'A slightly better', tie: 'Tie', B1: 'B slightly better', B2: 'B better', none: 'Nothing to compare' };
 const EV_INPUT = { smpl: ' · SMPL input' };
 
 const evWhen = t => new Date(t * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 const evBadge = p => el('span', { class: `ev-badge ${p}` }, p === 'tie' ? 'Tie' : `Picked ${p}`);
-const evHere = () => EV.data.evaluations.filter(r => r.place === EV.place);
+const evHere = () => EV.data.evaluations;
 
 async function evLoad(tab) {
   try {
@@ -26,16 +25,14 @@ async function evLoad(tab) {
 function evRender(tab) {
   const root = $(`#tab-${tab}`);
   if (!EV.data) { root.replaceChildren(el('div', { class: 'panel' }, EV.error)); return; }
-  const places = el('div', { class: 'ev-toolbar' }, ...EV_PLACES.map(([key, label]) =>
-    el('button', { class: EV.place === key ? 'on' : '', onclick: () => { EV.place = key; EV.sel = null; evRender(tab); } },
-      `${label} (${EV.data.evaluations.filter(r => r.place === key).length})`)),
+  const toolbar = el('div', { class: 'ev-toolbar' },
     el('button', { class: 'ev-refresh', onclick: () => evLoad(tab) }, 'Refresh'));
-  root.replaceChildren(places, ...(tab === 'leaderboard' ? evBoard() : evList()));
+  root.replaceChildren(toolbar, ...(tab === 'leaderboard' ? evBoard() : evList()));
 }
 
 // ------------------------------------------------------------------ leaderboard
 function evBoard() {
-  const rows = EV.data.leaderboard[EV.place];
+  const rows = Array.isArray(EV.data.leaderboard) ? EV.data.leaderboard : EV.data.leaderboard.real;   // a station not restarted yet still sends {real, sim}
   if (!rows.length) return [el('div', { class: 'panel muted' }, 'No saved evaluations here yet.')];
   const bar = r => el('div', { class: 'ev-wtl', title: `${r.wins} wins, ${r.ties} ties, ${r.losses} losses` },
     ...[['w', r.wins], ['t', r.ties], ['l', r.losses]].map(([k, n]) => el('i', { class: k, style: `flex: ${n}` })));
@@ -132,7 +129,7 @@ function evDetail(r) {
   const openEditor = () => { if (!editor.firstChild) editor.append(evEditor(r, () => editor.replaceChildren())); editor.scrollIntoView({ behavior: 'smooth' }); };
   return [
     el('div', { class: 'panel' },
-      el('div', { class: 'ev-row muted' }, el('span', {}, r.place === 'real' ? 'Real G1' : 'Simulator'), el('span', {}, evWhen(r.saved_at))),
+      el('div', { class: 'ev-row muted' }, el('span', {}, 'Real G1'), el('span', {}, evWhen(r.saved_at))),
       el('h2', {}, `“${r.take.label || r.take.take_id}”`),
       el('div', { class: 'muted' }, [`Evaluator ${r.operator || 'unknown'}`, r.take.seconds ? `${r.take.seconds} s motion` : '',
         r.take.difficulty_scale === 10 && r.take.difficulty ? `difficulty ${r.take.difficulty}/10` : '',
