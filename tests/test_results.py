@@ -59,6 +59,29 @@ def test_leaderboard_counts_a_tie_as_half_a_win(tmp_path):
     assert [r['controller'] for r in leaderboard(evaluations(tmp_path))] == ['z', 'x', 'y']
 
 
+def test_the_unofficial_rating_orders_by_strength_and_stays_finite(tmp_path):
+    for n, (a, b, p) in enumerate([('x', 'y', 'A'), ('y', 'z', 'A'), ('x', 'z', 'A'), ('z', 'x', 'B')], 1):
+        save(tmp_path, n, a, b, p)
+    rows = {r['controller']: r for r in leaderboard(evaluations(tmp_path))}
+    assert rows['x']['rating'] > rows['y']['rating'] > rows['z']['rating']         # x never lost, z never won
+    assert abs(sum(r['rating'] for r in rows.values()) - 4500) <= 3                  # 1500 is the average
+    assert all(0 < r['rating_pm'] < 2000 for r in rows.values())
+    save(tmp_path, 5, 'x', 'y', 'tie')
+    again = {r['controller']: r for r in leaderboard(evaluations(tmp_path))}
+    assert again['x']['rating'] - again['y']['rating'] < rows['x']['rating'] - rows['y']['rating']
+
+
+def test_a_harder_take_counts_for_more_in_the_rating(tmp_path):
+    def board(difficulty):
+        root = tmp_path / str(difficulty)
+        take = {'capture_id': 'c', 'take_id': 't001', 'difficulty': difficulty, 'difficulty_scale': 10}
+        save(root, 1, 'x', 'y', 'A', take=take)
+        save(root, 2, 'y', 'x', 'A', take={**take, 'difficulty': 5})
+        return {r['controller']: r['rating'] for r in leaderboard(evaluations(root))}
+    hard, easy = board(10), board(1)
+    assert hard['x'] - hard['y'] > easy['x'] - easy['y']
+
+
 def test_videos_are_served_only_for_saved_evaluations(tmp_path):
     folder = save(tmp_path, 1, 'x', 'y', 'A')
     doc = json.loads((folder / 'result.json').read_text())
@@ -88,9 +111,11 @@ def test_the_label_follows_the_take(tmp_path):
     shown = lambda: evaluations(root)[0]['take']
     assert shown()['label'] == 'wave'                        # no capture to read: what was saved
     (tmp_path / cid).mkdir()
-    now = {'take_id': 't001', 'label': 'two punches', 'instruction': 'Punch twice.', 'created': 0}
+    now = {'take_id': 't001', 'label': 'two punches', 'instruction': 'Punch twice.', 'created': 0,
+           'difficulty': 7, 'difficulty_scale': 10}
     (tmp_path / cid / 'takes.json').write_text(json.dumps([now]))
     assert (shown()['label'], shown()['instruction']) == ('two punches', 'Punch twice.')
+    assert (shown()['difficulty'], shown()['difficulty_scale']) == (7, 10)       # re-rated after the evaluation
     assert json.loads(next(root.glob('*/result.json')).read_text())['take']['label'] == 'wave'
     (tmp_path / cid / 'takes.json').write_text(json.dumps([{**now, 'created': 1e12}]))    # the number, reused
     assert shown()['label'] == 'wave'

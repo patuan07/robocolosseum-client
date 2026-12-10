@@ -310,14 +310,18 @@ evaluation appears only after its scores are submitted, so an open one stays bli
 
 - **Evaluations**: every comparison, newest first, with search and a filter by pick. Selecting one shows both policies,
   the scores, notes and videos (**Play both**). Older results have no difficulty or completion answer.
-  A take's label and instruction show as they are now in Review (`result.json` keeps what they were when saved).
+  A take's label, instruction and difficulty show as they are now in Review, so re-rating a take corrects its earlier evaluations too (`result.json` keeps what they were when saved).
 - **Edit scores** (at the top of a selected evaluation) corrects completion, fell, followed, observations, the
   comparisons, the overall pick and the note. A reason is required. Which policies ran, the take and the videos cannot
   be changed. `result.json` gets the new values plus `edits`: when, who (the station's `--operator`), why and the
   replaced values. The policy names are known by then, so an edit is not a blind score. A router that already received
   the result keeps the old version.
 - **Leaderboard**: wins, ties, losses and win % per policy, from the overall preference. A tie counts as half a win.
-  There is no rating yet.
+  The order is by win %. **Rating (unofficial)** is a Bradley-Terry estimate with a rough ± range: 1500 is average, a tie
+  is half a win, a comparison counts by difficulty (difficulty / 5.5, so harder takes count more; an unrated take counts
+  as 1), and each input is rated only against others given that input. It is **not** the RoboColosseum rating, whose
+  priors and fitting method are not published. With a handful of comparisons per policy the ± is several hundred
+  points: read it as a trend. Success/failure and the sub-scores are not used.
 
 ## Scoring now, writing later (the Unfinished tab)
 

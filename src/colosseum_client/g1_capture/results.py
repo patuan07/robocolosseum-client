@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -126,8 +127,8 @@ def _load(folder: Path) -> dict | None:
 
 
 def _as_named_now(data: Path, found: list[dict]) -> None:
-    """Show each take's label and instruction as they are now. result.json keeps what they were when it was saved,
-    which is also what shows once the take is gone."""
+    """Show each take's label, instruction and difficulty as they are now, so that correcting a take also corrects its
+    evaluations. result.json keeps what they were when it was saved, which is also what shows once the take is gone."""
     read: dict[str, dict] = {}
     for r in found:
         take, cid = r['take'], str(r['take']['capture_id'])
@@ -142,6 +143,8 @@ def _as_named_now(data: Path, found: list[dict]) -> None:
         # a deleted take's number can be given out again: a take made after the evaluation is another motion
         if now and (now.get('created') or 0) <= r['saved_at']:
             take.update({k: str(now[k] or '') for k in ('label', 'instruction') if k in now})
+            if 'difficulty' in now:
+                take.update(difficulty=now['difficulty'], difficulty_scale=now.get('difficulty_scale'))
 
 
 def evaluations(rollouts: Path) -> list[dict]:
@@ -151,10 +154,63 @@ def evaluations(rollouts: Path) -> list[dict]:
     return sorted(found, key=lambda r: r['saved_at'], reverse=True)
 
 
-def leaderboard(results: list[dict]) -> list[dict]:
-    """Wins, ties and losses of every controller, from the overall preference. No rating.
+ELO_SCALE = 400 / math.log(10)          # rating points per unit of log-strength: 400 points = 10 times the odds
+PRIOR = 1.0                             # weight of a tie against an average opponent, so a clean sweep stays finite
 
-    win_pct counts a tie as half a win. The same controller given another input is another row."""
+
+def difficulty_weight(r: dict) -> float:
+    """How much one comparison counts: its difficulty over 5.5, the middle of 1-10. An unrated take counts as 1."""
+    t = r['take']
+    d = t.get('difficulty') if t.get('difficulty_scale') == 10 else None
+    return d / 5.5 if type(d) is int and 1 <= d <= 10 else 1.0
+
+
+def bradley_terry(results: list[dict]) -> dict[str, tuple[int, int]]:
+    """UNOFFICIAL Bradley-Terry rating {controller: (rating, plus_minus)} from the overall preferences.
+
+    Not the RoboColosseum rating (its priors and fitting method are not published). A tie counts as half a win each,
+    a comparison counts by difficulty_weight, and a weak prior (a tie against an average opponent) keeps a clean sweep
+    from running away. 1500 is the average controller; 400 points more means 10 times the odds of winning.
+    plus_minus is a rough 95 % range; with few comparisons it is wide."""
+    games = []                                           # (i, j, weight, score of i)
+    for r in results:
+        i, j = r['sides']['A']['controller'], r['sides']['B']['controller']
+        if i != j:
+            games.append((i, j, difficulty_weight(r), 1.0 if r['preference'] == 'A' else 0.5 if r['preference'] == 'tie' else 0.0))
+    names = sorted({c for g in games for c in g[:2]})
+    if not names:
+        return {}
+    pi = dict.fromkeys(names, 1.0)
+    for _ in range(500):                                 # minorise-maximise: each strength from the others' latest
+        new = {}
+        for c in names:
+            wins, total = PRIOR / 2, PRIOR / (pi[c] + 1)
+            for i, j, w, score in games:
+                if c in (i, j):
+                    wins += w * (score if c == i else 1 - score)
+                    total += w / (pi[i] + pi[j])
+            new[c] = wins / total
+        mean = math.exp(sum(math.log(v) for v in new.values()) / len(new))
+        new = {c: v / mean for c, v in new.items()}
+        done = max(abs(math.log(new[c] / pi[c])) for c in names) < 1e-9
+        pi = new
+        if done:
+            break
+    out = {}
+    for c in names:
+        info = PRIOR * pi[c] / (pi[c] + 1) ** 2
+        for i, j, w, _ in games:
+            if c in (i, j):
+                info += w * pi[i] * pi[j] / (pi[i] + pi[j]) ** 2
+        out[c] = (round(1500 + ELO_SCALE * math.log(pi[c])), round(1.96 * ELO_SCALE / math.sqrt(info)))
+    return out
+
+
+def leaderboard(results: list[dict]) -> list[dict]:
+    """Wins, ties and losses of every controller, from the overall preference, with an unofficial rating beside them.
+
+    win_pct counts a tie as half a win and decides the order. The same controller given another input is another row,
+    and is rated only against the others given that input."""
     rows: dict[tuple, dict] = {}
     for r in sorted(results, key=lambda r: r['saved_at']):
         for x in SIDES:
@@ -163,9 +219,11 @@ def leaderboard(results: list[dict]) -> list[dict]:
                                                                   'wins': 0, 'ties': 0, 'losses': 0})
             row['name'] = s['name']                      # the newest name it ran under
             row['ties' if r['preference'] == 'tie' else 'wins' if r['preference'] == x else 'losses'] += 1
+    rated = {inp: bradley_terry([r for r in results if r['input'] == inp]) for inp in {k[1] for k in rows}}
     for row in rows.values():
         row['comparisons'] = row['wins'] + row['ties'] + row['losses']
         row['win_pct'] = 100 * (row['wins'] + row['ties'] / 2) / row['comparisons']
+        row['rating'], row['rating_pm'] = rated[row['input']].get(row['controller'], (None, None))
     return sorted(rows.values(), key=lambda k: (-k['win_pct'], -k['comparisons'], k['name']))
 
 

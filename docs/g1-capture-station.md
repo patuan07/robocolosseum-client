@@ -129,7 +129,8 @@ take is still `done` with its overlays and the page shows `preview_error`.
 ## Not built yet
 
 - No upload to the RoboColosseum Router. `--router` copies results and files to a local stand-in only.
-- No rating on the Leaderboard, and no automatic motion-quality scoring: the person evaluating scores the runs.
+- The Leaderboard rating is an unofficial Bradley-Terry estimate (`results.bradley_terry`), not the RoboColosseum
+  DCR, and there is no automatic motion-quality scoring: the person evaluating scores the runs.
 - No authentication (local only), no multi-operator locking, no editing of an approved capture's history.
 - PICO takes can only be processed after the session is ended; the headset has no haptics, cues are spoken on the laptop.
 - Uploads over 4 GB are refused; webcam recording is held in browser memory until Stop.

@@ -38,16 +38,20 @@ function evBoard() {
     ...[['w', r.wins], ['t', r.ties], ['l', r.losses]].map(([k, n]) => el('i', { class: k, style: `flex: ${n}` })));
   return [el('div', { class: 'panel' },
     el('table', { class: 'ev-board' },
-      el('thead', {}, el('tr', {}, ...['#', 'Policy', 'Win %', 'Record', 'W', 'T', 'L', 'Comparisons'].map(h => el('th', {}, h)))),
+      el('thead', {}, el('tr', {}, ...['#', 'Policy', 'Win %', 'Rating (unofficial)', 'Record', 'W', 'T', 'L', 'Comparisons'].map(h => el('th', {}, h)))),
       el('tbody', {}, ...rows.map((r, i) => el('tr', {},
         el('td', { class: 'muted' }, String(i + 1)),
         el('td', {}, el('b', {}, r.name), EV_INPUT[r.input] || ''),
         el('td', { class: 'ev-pct' }, `${Math.round(r.win_pct)}%`),
+        el('td', { title: 'Bradley-Terry, not the RoboColosseum rating. The range is rough and wide with few comparisons.' },
+          r.rating == null ? '' : [String(r.rating), el('span', { class: 'muted' }, ` ±${r.rating_pm}`)]),
         el('td', {}, bar(r)),
         el('td', {}, String(r.wins)), el('td', {}, String(r.ties)), el('td', {}, String(r.losses)),
         el('td', {}, String(r.comparisons)))))),
     el('p', { class: 'muted' }, 'From the overall preference of each saved evaluation. Win % counts a tie as half a win. ' +
-      'Sorted by win %, then by number of comparisons; this is not a rating, and a few comparisons say very little.'))];
+      'Sorted by win %, then by number of comparisons. The rating is an unofficial Bradley-Terry estimate (1500 is average; ' +
+      'a tie is half a win; harder takes count more; each input is rated on its own). It is not the RoboColosseum rating, ' +
+      'and with a few comparisons the ± range says how little it means.'))];
 }
 
 // ------------------------------------------------------------------ evaluations
